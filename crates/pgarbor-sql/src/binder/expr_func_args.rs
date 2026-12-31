@@ -199,23 +199,37 @@ pub(super) struct CallFlags {
     pub(super) order_by: bool,
 }
 
-/// Is this argument the parser's `VARIADIC` marker (`crate::parser::VARIADIC_MARKER`)?
-pub(in super::super) fn is_variadic_marker(a: &FunctionArg) -> bool {
-    variadic_marker(a).is_some()
+/// Is this argument the parser's `VARIADIC` marker (`SyntaxMarker::Variadic`)?
+pub(in super::super) fn is_variadic_marker(b: &Binder, a: &FunctionArg) -> bool {
+    variadic_marker(b, a).is_some()
 }
 
-fn variadic_marker(a: &FunctionArg) -> Option<&sqlparser::ast::Ident> {
+fn variadic_marker<'a>(b: &'a Binder, a: &FunctionArg) -> Option<&'a crate::table_layout::SyntaxMarker> {
     let id = match a {
         FunctionArg::Named { name, .. } => Some(name),
         FunctionArg::ExprNamed { name: Expr::Identifier(id), .. } => Some(id),
         _ => None,
-    };
-    id.filter(|i| i.quote_style == Some('"') && i.value.starts_with(crate::parser::VARIADIC_MARKER))
+    }?;
+    matches!(b.syntax_marker(id.span), Some(crate::table_layout::SyntaxMarker::Variadic { .. }))
+        .then(|| b.syntax_marker(id.span))
+        .flatten()
 }
 
 /// The parameter that a `VARIADIC name => expr` argument names.
-pub(in super::super) fn variadic_arg_name(a: &FunctionArg) -> Option<sqlparser::ast::Ident> {
-    variadic_marker(a).and_then(crate::parser::variadic_name)
+pub(in super::super) fn variadic_arg_name(b: &Binder, a: &FunctionArg) -> Option<sqlparser::ast::Ident> {
+    let id = match a {
+        FunctionArg::Named { name, .. } => Some(name),
+        FunctionArg::ExprNamed { name: Expr::Identifier(id), .. } => Some(id),
+        _ => None,
+    }?;
+    match variadic_marker(b, a)? {
+        crate::table_layout::SyntaxMarker::Variadic { name: Some(value), quoted } => Some(sqlparser::ast::Ident {
+            value: value.clone(),
+            quote_style: quoted.then_some('"'),
+            span: id.span,
+        }),
+        _ => None,
+    }
 }
 
 /// Note that a call names parameter `id`, which it may do once.
@@ -229,11 +243,11 @@ pub(in super::super) fn add_arg_name(b: &mut Binder, names: &[Option<String>], i
 
 /// Does the call use the VARIADIC keyword (`f(a, VARIADIC arr)`)? PG grammar allows it only as the
 /// last argument, so a marker anywhere else is a syntax error.
-pub(in super::super) fn variadic_call(f: &Function, pos: Option<u32>) -> Result<bool> {
+pub(in super::super) fn variadic_call(b: &Binder, f: &Function, pos: Option<u32>) -> Result<bool> {
     let FunctionArguments::List(list) = &f.args else {
         return Ok(false);
     };
-    let marks: Vec<usize> = list.args.iter().enumerate().filter(|(_, a)| is_variadic_marker(a)).map(|(i, _)| i).collect();
+    let marks: Vec<usize> = list.args.iter().enumerate().filter(|(_, a)| is_variadic_marker(b, a)).map(|(i, _)| i).collect();
     match marks.as_slice() {
         [] => Ok(false),
         [i] if *i + 1 == list.args.len() => Ok(true),
@@ -317,7 +331,7 @@ pub(super) fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Opt
         FunctionArguments::List(list) => {
             let mut seen_named = false;
             for a in &list.args {
-                if is_variadic_marker(a) {
+                if is_variadic_marker(b, a) {
                     // The last argument, with or without a name; the variadic flag itself comes from
                     // `variadic_call`.
                     let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
@@ -325,7 +339,7 @@ pub(super) fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Opt
                     else {
                         return Err(diag::syntax("syntax error", pos));
                     };
-                    let name = match variadic_arg_name(a) {
+                    let name = match variadic_arg_name(b, a) {
                         Some(id) => add_arg_name(b, &names, &id)?,
                         None if seen_named => {
                             return Err(diag::syntax("positional argument cannot follow named argument", super::super::ddl_function::variadic_pos(b, e)));
@@ -473,8 +487,8 @@ pub(super) fn take_arg(v: &mut [Option<BoundExpr>], i: usize) -> Result<BoundExp
 
 /// Bind one default expression text in an empty scope (no column references are possible).
 pub(super) fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
-    let expr = crate::parser::parse_expr_text(&stored.sql)?;
+    let (expr, markers) = crate::parser::parse_expr_with_markers(&stored.sql)?;
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(stored);
-    b.in_stored_text(|b| bind_expr(b, &expr, ExprCtx::column_default()))
+    b.with_extra_markers(markers, |b| b.in_stored_text(|b| bind_expr(b, &expr, ExprCtx::column_default())))
 }

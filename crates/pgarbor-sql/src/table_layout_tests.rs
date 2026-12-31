@@ -233,3 +233,41 @@ fn syntax_markers_are_isolated_across_create_schema_elements() {
     assert_eq!(e0.syntax_markers[0].marker, SyntaxMarker::Tablesample);
     assert!(stmts[0].schema_elements[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
 }
+
+#[test]
+fn migrated_markers_do_not_collide_with_user_sql_or_leak() {
+    let stmts = crate::parser::parse(
+        "SELECT * FROM ONLY t WHERE a BETWEEN SYMMETRIC 1 AND 5 AND 'x' IS JSON OBJECT WITH UNIQUE KEYS \
+         AND 'x'::xml IS DOCUMENT AND a OPERATOR(pg_catalog.=) ANY(ARRAY[1,2]); \
+         SELECT \"pgarbor_only\".t.\"pgarbor_star\", \"pgarbor_symmetric\"(1), \"pgarbor_is_json\", \
+         \"pgarbor_is_document\", \"pgarbor_from_expr\"(1), \"pgarbor_sqljson\"('x'), \"pgarbor_xml\"('x'), \
+         \"pgarbor_rows_from\"(1), \"pgarbor_quantified_operator\", \"pgarbor_variadic\" \
+         FROM \"pgarbor_only\".t WHERE \"pgarbor_current_of\"(c); \
+         CREATE SCHEMA ms \
+         CREATE VIEW v1 AS SELECT * FROM ONLY t WHERE 1 BETWEEN SYMMETRIC 0 AND 2 \
+         CREATE VIEW v2 AS SELECT \"pgarbor_only\".t.\"pgarbor_star\" FROM \"pgarbor_only\".t;",
+    )
+    .expect("parses");
+    assert_eq!(stmts.len(), 3);
+
+    // Statement 0 carries typed markers for all five rewritten constructs.
+    let l0 = stmts[0].table_layout.as_ref().expect("stmt 0 layout");
+    assert!(l0.syntax_markers.iter().any(|e| e.marker == SyntaxMarker::Only));
+    assert!(l0.syntax_markers.iter().any(|e| e.marker == SyntaxMarker::Symmetric));
+    assert!(l0.syntax_markers.iter().any(|e| matches!(
+        e.marker,
+        SyntaxMarker::IsJson { negated: false, kind: "OBJECT", unique: true }
+    )));
+    assert!(l0.syntax_markers.iter().any(|e| matches!(e.marker, SyntaxMarker::IsDocument { negated: false })));
+    assert!(l0.syntax_markers.iter().any(|e| matches!(&e.marker, SyntaxMarker::QuantifiedOperator(op) if op == "pg_catalog.=")));
+
+    // Statement 1 spells every placeholder identifier verbatim in user SQL -> zero markers.
+    assert!(stmts[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+
+    // CREATE SCHEMA isolates markers per element.
+    assert_eq!(stmts[2].schema_elements.len(), 2);
+    let e0 = stmts[2].schema_elements[0].table_layout.as_ref().expect("v1 layout");
+    assert!(e0.syntax_markers.iter().any(|e| e.marker == SyntaxMarker::Only));
+    assert!(e0.syntax_markers.iter().any(|e| e.marker == SyntaxMarker::Symmetric));
+    assert!(stmts[2].schema_elements[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+}

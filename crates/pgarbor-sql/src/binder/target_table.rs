@@ -202,7 +202,7 @@ pub fn open_target_table(
 
     let alias_name: Option<String> = alias.map(|id| b.ident(id));
     let mut entry = target_range_entry(b, rel, alias_name.as_deref(), kind)?;
-    if crate::names::is_only_marked(name)
+    if crate::names::is_only_marked(name, b.table_layout.as_ref())
         && let crate::ir::RangeKind::Relation { only, .. } = &mut entry.kind {
             *only = true;
         }

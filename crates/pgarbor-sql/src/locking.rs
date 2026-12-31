@@ -272,7 +272,7 @@ pub(crate) fn decode(lock: &LockClause) -> Result<(LockStrength, Vec<&Ident>)> {
     for part in lock.of.iter().flat_map(|name| &name.0) {
         match part {
             ObjectNamePart::Identifier(id) => names.push(id),
-            _ => return Err(PgError::internal("locking clause names a function")),
+            ObjectNamePart::Function(_) => return Err(PgError::internal("locking clause names a function")),
         }
     }
     let Some(marked) = names.first().and_then(|id| id.value.strip_prefix(MARKER)) else {

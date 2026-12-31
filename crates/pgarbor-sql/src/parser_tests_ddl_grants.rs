@@ -21,11 +21,15 @@ fn unnamed_procedure_params_get_marker_only_when_type_only() {
     let toks = Tokenizer::new(&PostgreSqlDialect {}, "CREATE PROCEDURE p(integer, IN x int, double precision, t DEFAULT 1)")
         .tokenize_with_location()
         .expect("tokenize");
-    let out = unnamed_procedure_params(&toks);
+    let mut markers = Vec::new();
+    let out = unnamed_procedure_params(&toks, &mut markers);
     let marked: Vec<String> = out
         .iter()
         .enumerate()
-        .filter(|(_, t)| matches!(&t.token, Token::Word(w) if w.value == UNNAMED_PARAM_MARKER))
+        .filter(|(_, t)| {
+            matches!(&t.token, Token::Word(w) if w.value == crate::table_layout::UNNAMED_PARAM_PLACEHOLDER)
+                && markers.iter().any(|m| m.span == t.span && m.marker == crate::table_layout::SyntaxMarker::UnnamedParam)
+        })
         .map(|(i, _)| match &out[i + 1].token {
             Token::Word(w) => w.value.clone(),
             _ => String::new(),
@@ -301,7 +305,7 @@ fn maintain_privilege_is_marked_only_in_privilege_lists() {
         let dialect = PostgreSqlDialect {};
         Tokenizer::new(&dialect, sql).tokenize_with_location().unwrap_or_default()
     };
-    let marked = |sql: &str| maintain_privilege_marker(&toks(sql)).len() != toks(sql).len();
+    let marked = |sql: &str| maintain_privilege_marker(&toks(sql), &mut Vec::new()).len() != toks(sql).len();
     assert!(marked("REVOKE MAINTAIN ON t FROM r"));
     assert!(marked("GRANT SELECT, MAINTAIN ON t TO r"));
     assert!(!marked("GRANT maintain TO r"));

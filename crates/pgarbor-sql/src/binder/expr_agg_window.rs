@@ -112,7 +112,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         ));
     }
 
-    let variadic_kw = expr_func::variadic_call(f, pos)?;
+    let variadic_kw = expr_func::variadic_call(b, f, pos)?;
     // Grouped aggregates in these arguments are evaluated before the window call.
     let mut arg_exprs = Vec::with_capacity(args.len());
     let mut ret = resolved.ret;

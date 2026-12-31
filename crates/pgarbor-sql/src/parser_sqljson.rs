@@ -1,14 +1,15 @@
 //! The SQL/JSON syntax sqlparser 0.63 cannot parse (PG `gram.y` `json_func_expr`, `json_table`,
-//! `json_predicate`, `json_array_constructor`), rewritten on the token stream.
+//! `json_predicate`, `json_array_constructor`), rewritten on the token stream using typed
+//! [`crate::table_layout::SyntaxMarker`] entries keyed by exact token `Span`.
 //!
-//! * `JSON_VALUE` / `JSON_QUERY` / `JSON_EXISTS` / `JSON_TABLE` calls become a call of the function
-//!   `"\0sqljson"` (PostgreSQL identifiers cannot hold NUL). Its first argument is a jsonb
-//!   description of the clauses; the expressions and type names follow as ordinary arguments
-//!   (`CAST(NULL AS type)` for a type), which the description refers to by number.
-//!   `binder::expr_sqljson` reads it back.
-//! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS NULL IN ("\0isjson..")`.
-//! * `FORMAT JSON` on a constructor argument becomes a `::json` cast; `JSON(x ..)` with clauses
-//!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
+//! * `JSON_VALUE` / `JSON_QUERY` / `JSON_EXISTS` / `JSON_TABLE` calls become a call of
+//!   `SQLJSON_PLACEHOLDER`. Its first argument is a jsonb description of the clauses; the expressions
+//!   and type names follow as ordinary arguments (`CAST(NULL AS type)` for a type), which the
+//!   description refers to by number. `binder::expr_sqljson` reads it back.
+//! * `x IS [NOT] JSON [kind] [WITH UNIQUE KEYS]` becomes `x IS NULL IN (IS_JSON_PLACEHOLDER)`.
+//! * `FORMAT JSON` on a constructor argument wraps it in `VALUE_FORMAT_PLACEHOLDER`;
+//!   `JSON(x ..)` with `WITH UNIQUE KEYS` becomes `JSON_CTOR_UNIQUE_PLACEHOLDER(x)`;
+//!   `JSON_ARRAY(query ..)` becomes the `SQLJSON_PLACEHOLDER` call above.
 use std::collections::HashSet;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -19,22 +20,16 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
-
-/// Function name standing for a rewritten SQL/JSON call.
-pub const SQLJSON_MARKER: &str = "\0sqljson";
-/// Prefix of the identifier standing for an `IS JSON` predicate: `"\0isjson <not> <kind> <unique>"`.
-pub const IS_JSON_MARKER: &str = "\0isjson";
-/// Function name standing for `JSON(x ...)` with `WITH UNIQUE KEYS`.
-pub const JSON_CTOR_UNIQUE_MARKER: &str = "\0jsonunique";
-
-/// Name of the call wrapping a constructor argument that has `FORMAT JSON`; its second argument is
-/// `"<position> <encoding>"`, the encoding `0` when none was written.
-pub const VALUE_FORMAT_MARKER: &str = "\0jsonformat";
-/// Separates a constructor's name from the note of its `RETURNING type FORMAT JSON` clause.
-pub const OUTPUT_FORMAT_MARKER: &str = "\0format ";
+use crate::table_layout::{
+    SyntaxMarker, SyntaxMarkerEntry, VALUE_FORMAT_PLACEHOLDER,
+};
 
 /// Rewrite the SQL/JSON syntax of a statement; `None` when it has none.
-pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
+pub(crate) fn rewrite(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Option<Vec<TokenWithSpan>>> {
     let relevant = |t: &TokenWithSpan| match &t.token {
         Token::Word(w) if w.quote_style.is_none() => {
             let v = w.value.as_bytes();
@@ -51,7 +46,7 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         .iter()
         .any(|t| word(t).as_deref() == Some("JSON_TABLE"))
         .then(|| compute_table_factors(&sig));
-    Rewriter { src }.expand(&sig, 0, &parens, table_factors.as_deref()).map(Some)
+    Rewriter { src, markers: syntax_markers }.expand(&sig, 0, &parens, table_factors.as_deref()).map(Some)
 }
 
 pub(super) fn word(t: &TokenWithSpan) -> Option<String> {
@@ -248,6 +243,7 @@ pub(super) struct Args {
 
 pub(super) struct Rewriter<'s> {
     pub(super) src: &'s SourceMap,
+    pub(super) markers: &'s mut Vec<SyntaxMarkerEntry>,
 }
 
 pub(super) fn synth(token: Token, like: &TokenWithSpan) -> TokenWithSpan {
@@ -364,15 +360,23 @@ fn object_key_separator(toks: &[TokenWithSpan], start: usize) -> Option<usize> {
         .then(|| start + parser.get_current_index())
 }
 
-/// `"\0jsonformat"(value, note)`
-pub(super) fn value_format(value: Vec<TokenWithSpan>, note: String, at: &TokenWithSpan) -> Vec<TokenWithSpan> {
-    let mut out = vec![quoted(VALUE_FORMAT_MARKER, at), synth(Token::LParen, at)];
+/// `VALUE_FORMAT_PLACEHOLDER(value, note)` backed by [`SyntaxMarker::ValueFormat`].
+pub(super) fn value_format(
+    value: Vec<TokenWithSpan>,
+    note: String,
+    at: &TokenWithSpan,
+    markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
+    markers.push(SyntaxMarkerEntry { span: at.span, marker: SyntaxMarker::ValueFormat });
+    let mut out = vec![quoted(VALUE_FORMAT_PLACEHOLDER, at), synth(Token::LParen, at)];
     out.extend(value);
     out.push(synth(Token::Comma, at));
     out.push(synth(Token::SingleQuotedString(note), at));
     out.push(synth(Token::RParen, at));
     out
 }
+
+pub(super) type FormatNoteTok = (String, TokenWithSpan);
 
 impl Rewriter<'_> {
     /// Eat `FORMAT JSON [ENCODING name]`: its note and its first token.
@@ -404,9 +408,14 @@ impl Rewriter<'_> {
         Ok(Some((format!("{} {encoding}", self.position(&start)), start)))
     }
 
-    /// The arguments of a constructor with each `value FORMAT JSON` wrapped, and the note of a
-    /// `RETURNING type FORMAT JSON`. `object` says that `:` and `VALUE` separate a key from its value.
-    pub(super) fn format_values(&self, toks: &[TokenWithSpan], object: bool) -> Result<(Vec<TokenWithSpan>, Option<String>)> {
+    /// The arguments of a constructor with each `value FORMAT JSON` wrapped, and the note (and
+    /// `FORMAT` keyword token) of a `RETURNING type FORMAT JSON`. `object` says that `:` and `VALUE`
+    /// separate a key from its value.
+    pub(super) fn format_values(
+        &mut self,
+        toks: &[TokenWithSpan],
+        object: bool,
+    ) -> Result<(Vec<TokenWithSpan>, Option<FormatNoteTok>)> {
         let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
         let mut c = Cursor { toks, at: 0 };
         let mut depth = 0usize;
@@ -419,10 +428,10 @@ impl Rewriter<'_> {
             if depth == 0 {
                 if let Some((note, at)) = self.format_note(&mut c)? {
                     if returning {
-                        output = Some(note);
+                        output = Some((note, at));
                     } else {
                         let value = out.split_off(start);
-                        out.extend(value_format(value, note, &at));
+                        out.extend(value_format(value, note, &at, self.markers));
                     }
                     continue;
                 }
@@ -446,19 +455,19 @@ impl Rewriter<'_> {
 }
 
 /// `IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` at the start of `toks`:
-/// the marker identifier and the number of tokens consumed.
-pub(super) fn is_json(toks: &[TokenWithSpan]) -> Option<(String, usize)> {
+/// the typed marker payload and the number of tokens consumed.
+pub(super) fn is_json(toks: &[TokenWithSpan]) -> Option<(SyntaxMarker, usize)> {
     let mut c = Cursor { toks, at: 1 };
     let negated = c.eat("NOT");
     if !c.eat("JSON") {
         return None;
     }
-    let kind = match c.word(0).as_deref() {
-        Some(k @ ("VALUE" | "SCALAR" | "ARRAY" | "OBJECT")) => {
-            c.at += 1;
-            k.to_string()
-        }
-        _ => "VALUE".to_string(),
+    let kind: &'static str = match c.word(0).as_deref() {
+        Some("VALUE") => { c.at += 1; "VALUE" }
+        Some("SCALAR") => { c.at += 1; "SCALAR" }
+        Some("ARRAY") => { c.at += 1; "ARRAY" }
+        Some("OBJECT") => { c.at += 1; "OBJECT" }
+        _ => "VALUE",
     };
     let mut unique = false;
     if matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE") {
@@ -466,7 +475,7 @@ pub(super) fn is_json(toks: &[TokenWithSpan]) -> Option<(String, usize)> {
         c.at += 2;
         c.eat("KEYS");
     }
-    Some((format!("{IS_JSON_MARKER} {} {kind} {}", u8::from(negated), u8::from(unique)), c.at))
+    Some((SyntaxMarker::IsJson { negated, kind, unique }, c.at))
 }
 
 #[cfg(test)]
@@ -481,9 +490,11 @@ mod tests {
         let src = SourceMap::new(&query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, &query)
             .tokenize_with_location().expect("tokenize");
-        let rewritten = rewrite(&tokens, &src)?.expect("rewritten");
+        let mut markers = Vec::new();
+        let rewritten = rewrite(&tokens, &src, &mut markers)?.expect("rewritten");
         let calls = rewritten.iter().filter(|t| matches!(&t.token,
-            Token::Word(w) if w.quote_style == Some('"') && w.value == SQLJSON_MARKER)).count();
+            Token::Word(w) if w.quote_style == Some('"') && w.value == crate::table_layout::SQLJSON_PLACEHOLDER)
+            && markers.iter().any(|m| m.span == t.span && m.marker == SyntaxMarker::SqlJson)).count();
         assert_eq!(calls, levels);
         Ok(())
     }
@@ -494,7 +505,7 @@ mod tests {
         let query = "SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on empty))";
         let src = SourceMap::new(query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"empty\"");
         assert_eq!(err.position, Some(79));
     }
@@ -505,7 +516,7 @@ mod tests {
         let query = "SELECT JSON_TABLE('[]', '$')";
         let src = SourceMap::new(query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
         assert_eq!(err.position, Some(18));
     }
@@ -519,12 +530,12 @@ mod tests {
         ] {
             let src = SourceMap::new(query);
             let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
-            assert!(rewrite(&tokens, &src).is_ok(), "{query}");
+            assert!(rewrite(&tokens, &src, &mut Vec::new()).is_ok(), "{query}");
         }
         let query = "ALTER TABLE dst ALTER COLUMN n TYPE int USING JSON_TABLE('[1]', '$')";
         let src = SourceMap::new(query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
         assert_eq!(err.position, Some(57));
     }
@@ -534,7 +545,7 @@ mod tests {
         let query = "SELECT JSON()";
         let src = SourceMap::new(query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \")\"");
         assert_eq!(err.position, Some(13));
     }
@@ -546,7 +557,7 @@ mod tests {
         let select_query = format!("SELECT {items}, (JSON_TABLE('[1]', '$[*]'))");
         let src = SourceMap::new(&select_query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, &select_query).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
 
         // Parenthesized elements after `,` in a FROM list are table references.
@@ -555,7 +566,7 @@ mod tests {
         );
         let src = SourceMap::new(&from_query);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, &from_query).tokenize_with_location().expect("tokenize");
-        assert!(rewrite(&tokens, &src).is_ok());
+        assert!(rewrite(&tokens, &src, &mut Vec::new()).is_ok());
         let sig: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
         let tf = compute_table_factors(&sig);
         let jt_idx = sig.iter().position(|t| word(t).as_deref() == Some("JSON_TABLE")).unwrap();
@@ -565,14 +576,14 @@ mod tests {
         let multi = "DELETE FROM a USING b; ALTER TABLE c ALTER COLUMN d TYPE int USING JSON_TABLE('[1]', '$')";
         let src = SourceMap::new(multi);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, multi).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
 
         // Nested SELECT inside FROM resets `, (` back to SELECT list.
         let nested = "SELECT * FROM (SELECT 1, (JSON_TABLE('[1]', '$')))";
         let src = SourceMap::new(nested);
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, nested).tokenize_with_location().expect("tokenize");
-        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        let err = rewrite(&tokens, &src, &mut Vec::new()).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
     }
 }

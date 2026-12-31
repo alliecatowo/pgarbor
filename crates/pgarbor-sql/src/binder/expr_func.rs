@@ -208,7 +208,9 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             return Err(diag::cross_database(&q, pos));
         }
     let name: String = qn.name.clone();
-    if name == crate::parser_xml::XML_MARKER {
+    if matches!(f.name.0.as_slice(), [sqlparser::ast::ObjectNamePart::Identifier(id)]
+        if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::Xml))
+    {
         return super::expr_xml::bind_call(b, f, ec);
     }
     let schema: Option<&str> = qn.schema.as_deref();
@@ -251,7 +253,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
 
     let flags = call_flags(f, pos)?;
-    let variadic_kw = variadic_call(f, pos)?;
+    let variadic_kw = variadic_call(b, f, pos)?;
     let cands = b
         .env
         .function_candidates(schema, &name)

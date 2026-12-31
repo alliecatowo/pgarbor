@@ -28,7 +28,7 @@ pub(super) fn bind_mixed(
             Statement::AlterTable(at) => at,
             _ => return Err(PgError::internal("mixed ALTER TABLE did not parse as AlterTable")),
         },
-        _ => return Err(PgError::internal("mixed ALTER TABLE did not parse as AST")),
+        Parsed::Extra(_) => return Err(PgError::internal("mixed ALTER TABLE did not parse as AST")),
     };
     let saved_id = std::mem::replace(&mut b.identity_groups, alter.identity_groups.iter().cloned().collect());
     let saved_fk = std::mem::replace(&mut b.fk_set_groups, alter.fk_set_groups.clone());

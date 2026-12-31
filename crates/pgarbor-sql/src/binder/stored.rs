@@ -576,8 +576,8 @@ fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeCo
 /// deparser, so a failure is internal (XX000 `could not bind stored expression`), except that an
 /// expression which stopped type-checking (a column changed type) reports its class 42 error.
 fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExpr> {
-    let ast = parse_expr_text(sql).map_err(internal_stored)?;
-    bind_expr(b, &ast, ec).map_err(|mut e| {
+    let (ast, markers) = crate::parser::parse_expr_with_markers(sql).map_err(internal_stored)?;
+    b.with_extra_markers(markers, |b| bind_expr(b, &ast, ec)).map_err(|mut e| {
         if e.sqlstate.class() != "42" {
             return internal_stored(e);
         }

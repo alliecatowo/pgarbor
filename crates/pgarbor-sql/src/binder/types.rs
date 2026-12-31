@@ -305,7 +305,7 @@ fn resolve_data_type_with(
     resolve: fn(&dyn TypeEnv, &TypeName) -> Result<TypeId>,
 ) -> Result<ResolvedType> {
     if let DataType::Custom(name, _) = dt
-        && let Some(parts) = pct_type_parts(name) {
+        && let Some(parts) = pct_type_parts(b, name) {
             return resolve_pct_type(b, &parts, pos);
         }
     let tn = data_type_to_type_name(b, dt, pos)?;
@@ -346,13 +346,13 @@ fn float_precision_position(src: &crate::source::SourceMap, pos: Option<u32>) ->
     Some(src.pos_of_byte(open + 1 + blanks))
 }
 
-/// The parts of a `rel.col%TYPE` reference (`parser::pct_type_refs` writes it as one marker identifier).
-pub(super) fn pct_type_parts(name: &ObjectName) -> Option<Vec<String>> {
+/// The parts of a `rel.col%TYPE` reference (`parser_rewrite_ddl_fn::pct_type_refs`).
+pub(super) fn pct_type_parts(b: &Binder, name: &ObjectName) -> Option<Vec<String>> {
     match name.0.as_slice() {
-        [ObjectNamePart::Identifier(id)] => id
-            .value
-            .strip_prefix(crate::parser::PCT_TYPE_MARKER)
-            .map(|rest| rest.split('\u{1}').map(str::to_string).collect()),
+        [ObjectNamePart::Identifier(id)] => match b.syntax_marker(id.span) {
+            Some(crate::table_layout::SyntaxMarker::PctType(parts)) => Some(parts.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -17,10 +17,8 @@ impl<'a> TreeWriter<'a> {
                 }
                 let how = if f.sql_normalize || f.sql_extract || f.sql_at_time_zone || f.sql_at_local || f.func == 3162 {
                     3
-                } else if f.is_cast_call {
-                    1
                 } else {
-                    0
+                    u8::from(f.is_cast_call)
                 };
                 let mut args = self.nodes(&f.args, &mut inputs)?;
                 if let Some(written) = &f.written_args {

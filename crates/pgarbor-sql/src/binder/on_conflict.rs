@@ -49,7 +49,6 @@ use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry,
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::parse_expr_text;
 use crate::table_layout::SyntaxMarker;
 
 #[path = "on_conflict_eval.rs"]
@@ -147,8 +146,9 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     for id in idents {
         if let Some(SyntaxMarker::ConflictWhere(text)) = b.syntax_marker(id.span) {
             let text = text.clone();
+            let (ast, markers) = crate::parser::parse_expr_with_markers(&text)?;
             // The predicate is bound as written: only an element's COLLATE says which index to match.
-            predicate = Some(bind_inference_text(b, parse_expr_text(&text)?, id, target)?);
+            predicate = Some(b.with_extra_markers(markers, |b| bind_inference_text(b, ast, id, target))?);
             continue;
         }
         if let Some(SyntaxMarker::ConflictExpr { expr, opclass, order }) = b.syntax_marker(id.span) {
@@ -402,14 +402,15 @@ fn resolve_inference_opclass(b: &mut Binder, text: &str) -> Result<Oid> {
 /// [`SyntaxMarker::ConflictExpr`]). Returns the expression and the collation written on it (0 = none). Errors
 /// are positioned in the query, see [`rebase_position`].
 fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTable) -> Result<(BoundExpr, Oid)> {
-    let (ast, collation) = match parse_expr_text(text)? {
+    let (parsed, markers) = crate::parser::parse_expr_with_markers(text)?;
+    let (ast, collation) = match parsed {
         Expr::Collate { expr, collation } => {
             let qn = b.qual(&collation)?;
             (*expr, b.env.collation_oid(qn.schema_str(), &qn.name)?)
         }
         ast => (ast, 0),
     };
-    Ok((bind_inference_text(b, ast, id, target)?, collation))
+    Ok((b.with_extra_markers(markers, |b| bind_inference_text(b, ast, id, target))?, collation))
 }
 
 fn bind_inference_text(b: &mut Binder, ast: Expr, id: &Ident, target: &TargetTable) -> Result<BoundExpr> {

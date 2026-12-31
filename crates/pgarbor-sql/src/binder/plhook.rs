@@ -255,7 +255,7 @@ pub(crate) fn unlimited_params<T>(src: &SourceMap, f: impl FnOnce() -> T) -> T {
             });
         }
     }
-    UNLIMITED.with(|u| u.borrow_mut().push(src as *const SourceMap));
+    UNLIMITED.with(|u| u.borrow_mut().push(std::ptr::from_ref::<SourceMap>(src)));
     let _pop = Pop;
     f()
 }

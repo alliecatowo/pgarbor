@@ -28,18 +28,20 @@ use super::expr_func::bind_function_call;
 use super::types;
 use crate::diag;
 use crate::ir::{BoundExpr, CoercionForm, ExprKind, JsonAgg, JsonCtorExpr, JsonCtorKind};
-use crate::parser::JSON_UNIQUE_KEYS_MARKER;
-use crate::parser_sqljson::{OUTPUT_FORMAT_MARKER, VALUE_FORMAT_MARKER};
+use crate::table_layout::SyntaxMarker;
 
 /// `(lower-case name, WITH UNIQUE KEYS was written)` of an unqualified, unquoted SQL/JSON constructor
-/// call name (or of the renamed form produced by the parser marker).
-fn call_name(f: &Function) -> Option<(String, bool)> {
+/// call name (or of a call carrying a [`SyntaxMarker::JsonOutputFormat`] marker).
+fn call_name(b: &Binder, f: &Function) -> Option<(String, bool)> {
     let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else {
         return None;
     };
     match id.quote_style {
         None => Some((id.value.to_ascii_lowercase(), false)),
-        Some('"') => id.value.strip_suffix(JSON_UNIQUE_KEYS_MARKER).map(|n| (n.to_string(), true)),
+        Some('"') => match b.syntax_marker(id.span) {
+            Some(SyntaxMarker::JsonOutputFormat { name, unique, .. }) => Some((name.clone(), *unique)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -136,24 +138,19 @@ pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Resul
     if is_json_ctor(f) {
         return bind_parse(b, f, false, ec).map(Some);
     }
-    if is_unique_json_ctor(f) {
+    if is_unique_json_ctor(b, f) {
         return bind_parse(b, f, true, ec).map(Some);
     }
     if let Some(e) = bind_format(b, f, ec)? {
         return Ok(Some(e));
     }
-    // `RETURNING type FORMAT JSON [ENCODING e]` is noted in the name the parser gave the call.
-    let mut plain;
-    let mut f = f;
+    // `RETURNING type FORMAT JSON [ENCODING e]` is recorded on the call's marker entry.
     let mut output = None;
     if let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice()
-        && let Some((name, note)) = id.value.split_once(OUTPUT_FORMAT_MARKER) {
+        && let Some(SyntaxMarker::JsonOutputFormat { note: Some(note), .. }) = b.syntax_marker(id.span) {
             output = Some(FormatNote::parse(note)?);
-            plain = f.clone();
-            plain.name = ObjectName::from(vec![sqlparser::ast::Ident::new(name)]);
-            f = &plain;
         }
-    let Some((name, unique)) = call_name(f) else {
+    let Some((name, unique)) = call_name(b, f) else {
         return Ok(None);
     };
     if f.over.is_some() && name != "json_arrayagg" && name != "json_objectagg" {
@@ -176,8 +173,8 @@ fn is_json_ctor(f: &Function) -> bool {
         if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("json"))
 }
 
-fn is_unique_json_ctor(f: &Function) -> bool {
-    matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value == crate::parser_sqljson::JSON_CTOR_UNIQUE_MARKER)
+fn is_unique_json_ctor(b: &Binder, f: &Function) -> bool {
+    matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if b.syntax_marker(id.span) == Some(&SyntaxMarker::JsonCtorUnique))
 }
 
 /// A written `FORMAT JSON [ENCODING e]` clause.
@@ -246,9 +243,9 @@ fn key_arg(b: &mut Binder, e: &sqlparser::ast::Expr, ec: ExprCtx) -> Result<Boun
     coerce::resolve_unknown_output(b, &arg)
 }
 
-/// The value the parser wrapped in `"\0jsonformat"(value, note)`.
+/// The value the parser wrapped in `VALUE_FORMAT_PLACEHOLDER(value, note)`.
 fn bind_format(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    if !matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if id.value == VALUE_FORMAT_MARKER) {
+    if !matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(id)] if b.syntax_marker(id.span) == Some(&SyntaxMarker::ValueFormat)) {
         return Ok(None);
     }
     let broken = || PgError::internal("a malformed FORMAT JSON value");

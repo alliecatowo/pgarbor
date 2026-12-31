@@ -2,27 +2,15 @@
 
 use super::*;
 
-/// Prefix of the marker name part that carries the `TABLESPACE name` clause of a CREATE statement.
-pub const TABLESPACE_MARKER: &str = "\0pgarbor tablespace ";
-
-/// Prefix of the marker name part that carries `CREATE TABLE ... USING <user access method>`.
-pub const TABLE_AM_MARKER: &str = "\0pgarbor table am ";
-
-/// Name of the marker role that stands for the `MAINTAIN` privilege (PG 17+) in a GRANT/REVOKE privilege
-/// list: sqlparser 0.63 has no such action, so [`maintain_privilege_marker`] rewrites it into the action
-/// `ROLE "<marker>"`, which `binder::ddl_grant::privilege_bits` maps back to the MAINTAIN acl bit.
-pub const MAINTAIN_PRIVILEGE_MARKER: &str = "\0pgarbor maintain";
-
-/// Like [`MAINTAIN_PRIVILEGE_MARKER`], for the parameter privileges `SET` and `ALTER SYSTEM`. PostgreSQL accepts
-/// the names for every object kind and then reports 0LP01 for the kinds that lack them.
-pub const SET_PRIVILEGE_MARKER: &str = "\0pgarbor set";
-pub const ALTER_SYSTEM_PRIVILEGE_MARKER: &str = "\0pgarbor alter system";
-
 /// Rewrite the unquoted `MAINTAIN`, `SET` and `ALTER SYSTEM` privileges of a GRANT/REVOKE privilege list (a word at depth zero before
-/// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<marker>"`.
+/// the `ON` keyword, right after the verb, `FOR` or a comma) into `ROLE "<placeholder>"` backed by a typed
+/// [`crate::table_layout::SyntaxMarker`].
 /// Statements without a top-level `ON` (role membership grants) are unchanged, so a role named `maintain`
 /// still works there.
-pub(super) fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+pub(super) fn maintain_privilege_marker(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     if !matches!(sig.first().and_then(|&i| bare_word(&toks[i].token)).as_deref(), Some("GRANT" | "REVOKE")) {
         return toks.to_vec();
@@ -55,9 +43,18 @@ pub(super) fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWith
                 let word = bare_word(t);
                 let marker = match word.as_deref() {
                     Some("TEMP") => None,
-                    Some("SET") => Some(SET_PRIVILEGE_MARKER),
-                    Some("ALTER") => Some(ALTER_SYSTEM_PRIVILEGE_MARKER),
-                    _ => Some(MAINTAIN_PRIVILEGE_MARKER),
+                    Some("SET") => Some((
+                        crate::table_layout::SET_PRIVILEGE_PLACEHOLDER,
+                        crate::table_layout::SyntaxMarker::SetPrivilege,
+                    )),
+                    Some("ALTER") => Some((
+                        crate::table_layout::ALTER_SYSTEM_PRIVILEGE_PLACEHOLDER,
+                        crate::table_layout::SyntaxMarker::AlterSystemPrivilege,
+                    )),
+                    _ => Some((
+                        crate::table_layout::MAINTAIN_PRIVILEGE_PLACEHOLDER,
+                        crate::table_layout::SyntaxMarker::MaintainPrivilege,
+                    )),
                 };
                 // `SYSTEM`, the second word of its privilege.
                 let system = sig.get(k + 1).filter(|&&j| bare_word(&toks[j].token).as_deref() == Some("SYSTEM")).copied();
@@ -70,9 +67,9 @@ pub(super) fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWith
         }
     }
     // Replace from the back so earlier indexes stay valid.
-    for &(i, marker, system) in found.iter().rev() {
+    for (i, marker, system) in found.into_iter().rev() {
         let span = toks[i].span;
-        let Some(marker) = marker else {
+        let Some((placeholder, kind)) = marker else {
             // sqlparser only knows `TEMPORARY`; PG accepts `TEMP` as a synonym privilege name.
             out[i] = TokenWithSpan::new(Token::make_keyword("TEMPORARY"), span);
             continue;
@@ -80,22 +77,20 @@ pub(super) fn maintain_privilege_marker(toks: &[TokenWithSpan]) -> Vec<TokenWith
         if let Some(j) = system {
             out.remove(j);
         }
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry { span, marker: kind });
         out[i] = TokenWithSpan::new(Token::make_keyword("ROLE"), span);
-        out.insert(i + 1, marker_word(marker, span));
+        out.insert(i + 1, marker_word(placeholder, span));
     }
     out
 }
 
-/// Suffix of the function name `JSON_OBJECT` / `JSON_OBJECTAGG` when the call carried `WITH UNIQUE KEYS`.
-/// sqlparser 0.63 cannot parse that clause, so [`mark_json_unique_keys`] removes it and renames the
-/// function to a quoted identifier ending in this marker (it holds a NUL, which PostgreSQL identifiers
-/// cannot contain); `binder::expr_json` recognizes it.
-pub const JSON_UNIQUE_KEYS_MARKER: &str = "\0pgarbor json unique keys";
-
 /// Remove `WITH UNIQUE [KEYS]` / `WITHOUT UNIQUE [KEYS]` from `JSON_OBJECT(..)` and `JSON_OBJECTAGG(..)`
-/// calls. `WITH` additionally renames the function with [`JSON_UNIQUE_KEYS_MARKER`]; `WITHOUT` is the
-/// default and is simply dropped.
-pub(super) fn mark_json_unique_keys(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// calls. `WITH` additionally marks the function token with
+/// [`crate::table_layout::SyntaxMarker::JsonOutputFormat`]; `WITHOUT` is the default and is simply dropped.
+pub(super) fn mark_json_unique_keys(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !(0..sig.len()).any(|k| word(k).as_deref() == Some("UNIQUE")) {
@@ -147,8 +142,19 @@ pub(super) fn mark_json_unique_keys(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan
         }
         match (&t.token, renamed.contains(&i)) {
             (Token::Word(w), true) => {
-                let value = format!("{}{}", w.value.to_ascii_lowercase(), JSON_UNIQUE_KEYS_MARKER);
-                let word = Word { value, quote_style: Some('"'), keyword: Keyword::NoKeyword };
+                syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                    span: t.span,
+                    marker: crate::table_layout::SyntaxMarker::JsonOutputFormat {
+                        name: w.value.to_ascii_lowercase(),
+                        unique: true,
+                        note: None,
+                    },
+                });
+                let word = Word {
+                    value: crate::table_layout::JSON_UNIQUE_KEYS_PLACEHOLDER.to_string(),
+                    quote_style: Some('"'),
+                    keyword: Keyword::NoKeyword,
+                };
                 out.push(TokenWithSpan::new(Token::Word(word), t.span));
             }
             _ => out.push(t.clone()),

@@ -14,7 +14,8 @@ use sqlparser::ast::{With,
 use super::context::{Binder, ExprCtx};
 use super::{coerce, expr, order};
 use crate::ir::{BoundExpr, CycleClause, ExprKind, QueryBody, RangeEntry, RangeKind, SearchClause, SearchCycle};
-use crate::parser::{unescape_marker_field, Parsed, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
+use crate::parser::{unescape_marker_field, Parsed};
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, TableLayout};
 
 /// Internal field name PG `rewriteSearchCycle.c` assigns to the depth counter of `SEARCH BREADTH FIRST`.
 pub(super) const DEPTH_FIELD_NAME: &str = "*DEPTH*";
@@ -219,15 +220,51 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn parse_query(sql: &str) -> Result<Query> {
+fn parse_query_with_markers(sql: &str) -> Result<(Query, Vec<SyntaxMarkerEntry>)> {
     let parsed = crate::parser::parse_one(sql).map_err(|mut e| { e.position = None; e })?;
+    let markers = parsed.table_layout.map(|l| l.syntax_markers).unwrap_or_default();
     match parsed.parsed {
         Parsed::Ast(stmt) => match *stmt {
-            Statement::Query(q) => Ok(*q),
+            Statement::Query(q) => Ok((*q, markers)),
             _ => Err(malformed()),
         },
         Parsed::Extra(_) => Err(malformed()),
     }
+}
+
+fn parse_query(sql: &str) -> Result<Query> {
+    parse_query_with_markers(sql).map(|(q, _)| q)
+}
+
+/// Rebase marker spans produced by re-parsing synthetic SQL onto line-0 spans so they can never
+/// collide with real user-statement spans in `b.table_layout`.
+fn rebase_markers_into(b: &mut Binder<'_>, query: &mut Query, markers: Vec<SyntaxMarkerEntry>) {
+    if markers.is_empty() {
+        return;
+    }
+    let layout = b.table_layout.get_or_insert_with(TableLayout::default);
+    let mut seq = layout
+        .syntax_markers
+        .iter()
+        .filter(|e| e.span.start.line == 0)
+        .map(|e| e.span.start.column)
+        .max()
+        .unwrap_or(0);
+    let mut remapped: Vec<(sqlparser::tokenizer::Span, sqlparser::tokenizer::Span)> = Vec::with_capacity(markers.len());
+    for entry in markers {
+        seq = seq.saturating_add(1);
+        let loc = sqlparser::tokenizer::Location::new(0, seq);
+        let new_span = sqlparser::tokenizer::Span::new(loc, loc);
+        remapped.push((entry.span, new_span));
+        layout.syntax_markers.push(SyntaxMarkerEntry { span: new_span, marker: entry.marker });
+    }
+    let _ = sqlparser::ast::visit_expressions_mut(query, |e| {
+        if let Expr::Identifier(id) = e
+            && let Some((_, new_span)) = remapped.iter().find(|(old, _)| *old == id.span) {
+                id.span = *new_span;
+            }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
 }
 
 fn select_of(query: &mut Query) -> Result<&mut Select> {
@@ -300,9 +337,10 @@ fn own_name(kind: &str, n: usize, taken: &[String]) -> String {
 }
 
 /// `SELECT items FROM (term) AS w(columns)`.
-fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Result<Query> {
+fn wrap(b: &mut Binder<'_>, items: &str, columns: &[String], term: SetExpr, template: &Query) -> Result<Query> {
     let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
-    let mut outer = parse_query(&format!("SELECT {items} FROM (SELECT 1) AS \"*w*\"({list})"))?;
+    let (mut outer, markers) = parse_query_with_markers(&format!("SELECT {items} FROM (SELECT 1) AS \"*w*\"({list})"))?;
+    rebase_markers_into(b, &mut outer, markers);
     let from = select_of(&mut outer)?.from.first_mut().ok_or_else(malformed)?;
     let TableFactor::Derived { subquery, .. } = &mut from.relation else {
         return Err(malformed());
@@ -318,15 +356,15 @@ fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Res
 
 /// Move each placeholder item's marker into `from` of the item it follows, where [`Clauses::of`] reads
 /// it, and drop the placeholder.
-pub(super) fn fold(with: &With) -> Cow<'_, With> {
-    if !with.cte_tables.iter().any(is_placeholder) {
+pub(super) fn fold<'a>(with: &'a With, layout: Option<&TableLayout>) -> Cow<'a, With> {
+    if !with.cte_tables.iter().any(|cte| is_placeholder(cte, layout)) {
         return Cow::Borrowed(with);
     }
     let mut folded = with.clone();
     folded.cte_tables.clear();
     for cte in &with.cte_tables {
         match folded.cte_tables.last_mut() {
-            Some(owner) if is_placeholder(cte) => owner.from = Some(cte.alias.name.clone()),
+            Some(owner) if is_placeholder(cte, layout) => owner.from = Some(cte.alias.name.clone()),
             _ => folded.cte_tables.push(cte.clone()),
         }
     }
@@ -334,8 +372,8 @@ pub(super) fn fold(with: &With) -> Cow<'_, With> {
 }
 
 /// Whether the item only carries the `SEARCH` / `CYCLE` clauses of the one before it.
-pub(super) fn is_placeholder(cte: &Cte) -> bool {
-    cte.alias.name.value.starts_with(CTE_SEARCH_CYCLE_MARKER)
+pub(super) fn is_placeholder(cte: &Cte, layout: Option<&TableLayout>) -> bool {
+    layout.is_some_and(|l| matches!(l.syntax_marker(cte.alias.name.span), Some(SyntaxMarker::CteSearchCycle(_))))
 }
 
 impl Clauses {
@@ -356,8 +394,10 @@ impl Clauses {
     }
 
     /// The clauses `parser::mark_cte_search_cycle` recorded on the item.
-    pub(super) fn of(cte: &Cte) -> Result<Option<Clauses>> {
-        let Some(marked) = cte.from.as_ref().and_then(|f| f.value.strip_prefix(CTE_SEARCH_CYCLE_MARKER)) else {
+    pub(super) fn of(cte: &Cte, layout: Option<&TableLayout>) -> Result<Option<Clauses>> {
+        let Some(SyntaxMarker::CteSearchCycle(marked)) =
+            cte.from.as_ref().and_then(|f| layout.and_then(|l| l.syntax_marker(f.span)))
+        else {
             return Ok(None);
         };
         let mut out = Clauses { search: None, cycle: None };
@@ -564,9 +604,7 @@ impl Clauses {
             let key = row(&c.columns);
             left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
-            // `{key} OPERATOR(pg_catalog.=) ANY({prev})`, in the marked form the statement parser gives
-            // it: sqlparser alone cannot read a qualified operator before ANY.
-            let seen = format!("{key} ~ ANY((\"{QUANTIFIED_OPERATOR_MARKER}pg_catalog.=\", {prev}))");
+            let seen = format!("{key} OPERATOR(pg_catalog.=) ANY({prev})");
             right_items.push(format!("CASE WHEN {seen} THEN {to} ELSE {default} END AS {mark}"));
             right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{key}]) AS {path}"));
             stop = Some(format!("SELECT {}.{mark} OPERATOR(pg_catalog.<>) {to}", quote(&alias)));
@@ -602,8 +640,8 @@ impl Clauses {
         right_items.remove(0);
         let mut visible: Vec<String> = passed.iter().map(w).collect();
         visible.append(&mut right_items);
-        let new_left = wrap(&left_items.join(", "), columns, (*left.body).clone(), left)?;
-        let new_right = wrap(&visible.join(", "), &inner_columns, SetExpr::Select(select), left)?;
+        let new_left = wrap(b, &left_items.join(", "), columns, (*left.body).clone(), left)?;
+        let new_right = wrap(b, &visible.join(", "), &inner_columns, SetExpr::Select(select), left)?;
         Ok((new_left, *new_right.body))
     }
 }

@@ -23,7 +23,7 @@ use crate::parser::Parsed;
 /// Maps one sqlparser privilege to its acl bit and optional column list. Privileges that PostgreSQL
 /// does not have (the Snowflake forms) are syntax errors; those sqlparser 0.63 lacks (`MAINTAIN`, `SET`,
 /// `ALTER SYSTEM`) arrive as marker roles.
-pub(super) fn privilege_bits(action: &Action) -> Result<(u32, Option<&[Ident]>)> {
+pub(super) fn privilege_bits<'a>(b: &Binder, action: &'a Action) -> Result<(u32, Option<&'a [Ident]>)> {
     let item = match action {
         Action::Select { columns } => (acl_mode::SELECT, columns.as_deref()),
         Action::Insert { columns } => (acl_mode::INSERT, columns.as_deref()),
@@ -38,9 +38,19 @@ pub(super) fn privilege_bits(action: &Action) -> Result<(u32, Option<&[Ident]>)>
         Action::Create { obj_type: None } => (acl_mode::CREATE, None),
         Action::Execute { obj_type: None } => (acl_mode::EXECUTE, None),
         Action::Role { role } => match role.0.as_slice() {
-            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::MAINTAIN_PRIVILEGE_MARKER => (acl_mode::MAINTAIN, None),
-            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::SET_PRIVILEGE_MARKER => (acl_mode::SET, None),
-            [ObjectNamePart::Identifier(id)] if id.value == crate::parser::ALTER_SYSTEM_PRIVILEGE_MARKER => {
+            [ObjectNamePart::Identifier(id)]
+                if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::MaintainPrivilege) =>
+            {
+                (acl_mode::MAINTAIN, None)
+            }
+            [ObjectNamePart::Identifier(id)]
+                if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::SetPrivilege) =>
+            {
+                (acl_mode::SET, None)
+            }
+            [ObjectNamePart::Identifier(id)]
+                if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::AlterSystemPrivilege) =>
+            {
                 (acl_mode::ALTER_SYSTEM, None)
             }
             _ => return Err(diag::syntax_error_near(first_word(&action.to_string()), None)),

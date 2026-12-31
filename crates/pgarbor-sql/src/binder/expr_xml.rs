@@ -11,16 +11,17 @@ use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bare_value_function, bind_arg};
 use crate::ir::{BoundExpr, ExprKind, RangeColumn, XmlColumn, XmlExpr, XmlOp};
-use crate::parser_xml::{decode_spec, IS_DOCUMENT_MARKER, XML_MARKER};
+use crate::parser_xml::decode_spec;
+use crate::table_layout::SyntaxMarker;
 
 fn broken() -> PgError {
     PgError::internal("malformed XML construct")
 }
 
 /// The spec fields and argument expressions of a marker call; `None` for any other function.
-fn call(f: &Function) -> Option<(Vec<&str>, Vec<&Expr>)> {
+fn call<'a>(b: &Binder, f: &'a Function) -> Option<(Vec<&'a str>, Vec<&'a Expr>)> {
     let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
-    if id.value != XML_MARKER {
+    if b.syntax_marker(id.span) != Some(&SyntaxMarker::Xml) {
         return None;
     }
     let FunctionArguments::List(list) = &f.args else { return None };
@@ -44,8 +45,8 @@ pub(super) fn is_table(args: &[FunctionArg]) -> bool {
 }
 
 /// PG `FigureColname`: the construct's name.
-pub(super) fn column_name(f: &Function) -> Option<String> {
-    call(f).and_then(|(spec, _)| spec.first().map(|s| s.to_string()))
+pub(super) fn column_name(b: &Binder, f: &Function) -> Option<String> {
+    call(b, f).and_then(|(spec, _)| spec.first().map(|s| s.to_string()))
 }
 
 /// Bind `e` as a value of type `target` for the construct `what`.
@@ -94,7 +95,7 @@ fn stored_names(b: &Binder, names: Vec<String>) -> Vec<String> {
 
 /// `XMLTABLE` in FROM: the table expression and its columns.
 pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec<RangeColumn>)> {
-    let (spec, args) = call(f).ok_or_else(broken)?;
+    let (spec, args) = call(b, f).ok_or_else(broken)?;
     if spec.first() != Some(&"xmltable") {
         return Err(broken());
     }
@@ -153,7 +154,7 @@ pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec
 }
 
 pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundExpr> {
-    let (spec, args) = call(f).ok_or_else(broken)?;
+    let (spec, args) = call(b, f).ok_or_else(broken)?;
     let field = |i: usize| spec.get(i).copied().ok_or_else(broken);
     let mut bound = Vec::with_capacity(args.len());
     let mut ty = TypeId::of(oids::XML);
@@ -240,8 +241,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
 /// `x IS [NOT] DOCUMENT`, which the parser writes as `x IS NULL IN (marker)`.
 pub(super) fn bind_is_document(b: &mut Binder, tested: &Expr, list: &[Expr], ec: ExprCtx) -> Result<Option<BoundExpr>> {
     let (Expr::IsNull(left), [Expr::Identifier(id)]) = (tested, list) else { return Ok(None) };
-    let Some(rest) = id.value.strip_prefix(IS_DOCUMENT_MARKER) else { return Ok(None) };
-    let negated = rest.trim() == "1";
+    let Some(&SyntaxMarker::IsDocument { negated }) = b.syntax_marker(id.span) else { return Ok(None) };
     let value = typed(b, left, oids::XML, "IS DOCUMENT", ec)?;
     let node = XmlExpr { op: XmlOp::IsDocument { negated }, args: vec![value] };
     Ok(Some(BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::BOOL)))
@@ -266,7 +266,19 @@ mod tests {
         let spec = crate::parser_xml::encode_spec(&["xmlelement", "r", &usize::MAX.to_string()]);
         let expr = crate::parse_expr_text(&format!("marker('{spec}')"))?;
         let Expr::Function(mut f) = expr else { panic!("function expression") };
-        f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote('"', XML_MARKER))]);
+        let span = sqlparser::tokenizer::Span::new(
+            sqlparser::tokenizer::Location::new(1, 1),
+            sqlparser::tokenizer::Location::new(1, 7),
+        );
+        f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident {
+            value: crate::table_layout::XML_PLACEHOLDER.to_string(),
+            quote_style: Some('"'),
+            span,
+        })]);
+        binder.table_layout = Some(crate::table_layout::TableLayout {
+            syntax_markers: vec![crate::table_layout::SyntaxMarkerEntry { span, marker: SyntaxMarker::Xml }],
+            ..Default::default()
+        });
         let error = bind_call(&mut binder, &f, ExprCtx::check()).expect_err("oversized marker");
         assert_eq!(error.message, "malformed XML construct");
         Ok(())

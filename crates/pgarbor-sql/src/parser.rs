@@ -440,8 +440,7 @@ use self::rewrite_constraints_expr::*;
 use self::rewrite_expr::*;
 
 pub use self::rewrite_storage::IndexOpclassOpts;
-pub use self::rewrite_ddl_fn::{FN_ATTR_COST, FN_ATTR_ROWS, FN_ATTR_LEAKPROOF, PCT_TYPE_MARKER, ALTER_TYPE_COLLATE_MARKER};
-pub use self::rewrite_lex::{VARIADIC_MARKER, SYMMETRIC_MARKER, UNNAMED_PARAM_MARKER, is_create_procedure_text};
+pub use self::rewrite_lex::is_create_procedure_text;
 pub use self::rewrite_grant_routine::{
     is_alter_procedure_text,
     is_alter_routine_text,
@@ -453,24 +452,11 @@ pub use self::rewrite_grant_routine::{
     grant_routine_text,
     grant_further_routines,
 };
-pub use self::rewrite_domain_ctas::{
-    TABLESPACE_MARKER,
-    TABLE_AM_MARKER,
-    MAINTAIN_PRIVILEGE_MARKER,
-    SET_PRIVILEGE_MARKER,
-    ALTER_SYSTEM_PRIVILEGE_MARKER,
-    JSON_UNIQUE_KEYS_MARKER,
-};
-pub use self::rewrite_from_view::{ROWS_FROM_MARKER, ROWS_FROM_COLDEF_MARKER, STAR_MARKER, FORCE_QUOTE_ALL_MARKER};
-pub use self::rewrite_markers::{CURRENT_OF_MARKER, CTE_SEARCH_CYCLE_MARKER};
-pub use self::rewrite_constraints_expr::TABLE_NOT_NULL_MARKER;
 
 pub(crate) use self::rewrite_stage::{stage_statement, Staged};
-pub(crate) use self::rewrite_ddl_fn::{pct_type_refs};
+pub(crate) use self::rewrite_ddl_fn::pct_type_refs;
 pub(crate) use self::rewrite_lex::{bare_word};
-pub(crate) use self::rewrite_from_view::{variadic_name};
 pub(crate) use self::rewrite_targets_merge::{MergeInsertForms, merge_insert_overriding, CteOverriding};
-pub(crate) use self::rewrite_query_gen::{NO_FROM_MARKER, PARENTHESIZED_QUERY_MARKER, QUANTIFIED_OPERATOR_MARKER};
 pub(crate) use self::rewrite_markers::{USING_ALIAS_MARKER, unexpected_token, unescape_marker_field};
 pub(crate) use self::rewrite_expr::{parse_ast_tokens};
 
@@ -492,17 +478,23 @@ pub fn parse_one(sql: &str) -> Result<RawStatement> {
 /// Algorithm: `Parser::new(&PostgreSqlDialect{}).try_with_sql(sql)?.parse_expr()`, then require
 /// `EOF`; errors -> `XX000 could not parse stored expression "<sql>"`.
 pub fn parse_expr_text(sql: &str) -> Result<Expr> {
+    parse_expr_with_markers(sql).map(|(e, _)| e)
+}
+
+/// Parse a stand-alone expression together with any typed [`crate::table_layout::SyntaxMarkerEntry`]
+/// payloads produced while rewriting it.
+pub fn parse_expr_with_markers(sql: &str) -> Result<(Expr, Vec<crate::table_layout::SyntaxMarkerEntry>)> {
     borrowed(|| parse_expr_on_stack(sql))
 }
 
-fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
+fn parse_expr_on_stack(sql: &str) -> Result<(Expr, Vec<crate::table_layout::SyntaxMarkerEntry>)> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
-    // Operators are spelled as in a statement, so a stored `a !<! b` reads back as one operator.
     let src = SourceMap::new(sql);
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
-    let tokens = rewrite_expr_tokens(&tokens, &src)?;
+    let mut markers = Vec::new();
+    let tokens = rewrite_expr_tokens(&tokens, &src, &mut markers)?;
     let tokens = cast_collate_as_nested(&tokens).unwrap_or(tokens);
     let mut parser = nesting::parser(&dialect, tokens)?;
     let mut expr = parser.parse_expr().map_err(|e| match e {
@@ -513,7 +505,7 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     if !matches!(parser.peek_token().token, Token::EOF) {
         return Err(fail());
     }
-    Ok(expr)
+    Ok((expr, markers))
 }
 
 #[cfg(test)]

@@ -79,7 +79,7 @@ pub(in crate::binder) fn resolve_set_column(b: &mut Binder, target: &TargetTable
     for part in &name.0 {
         match part {
             ObjectNamePart::Identifier(id) => idents.push(id),
-            _ => return Err(diag::syntax("syntax error", pos)),
+            ObjectNamePart::Function(_) => return Err(diag::syntax("syntax error", pos)),
         }
     }
     let first: &Ident = match idents.first().copied() {
@@ -234,7 +234,7 @@ fn row_function_args(f: &Function) -> Option<Vec<Expr>> {
             }
             Some(out)
         }
-        _ => None,
+        FunctionArguments::Subquery(_) => None,
     }
 }
 

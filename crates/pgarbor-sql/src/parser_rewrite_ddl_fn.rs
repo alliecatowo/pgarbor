@@ -76,18 +76,14 @@ pub(super) fn strip_drop_index_concurrently(toks: Vec<TokenWithSpan>) -> Result<
     Ok(toks.into_iter().enumerate().filter(|(i, _)| *i != at).map(|(_, t)| t).collect())
 }
 
-/// Marker `SET` parameter names that stand for the `COST n`, `ROWS n` and `[NOT] LEAKPROOF` attributes of
-/// `CREATE FUNCTION` (names contain a NUL, which PostgreSQL identifiers cannot). sqlparser 0.63 has no AST
-/// for them, so [`function_cost_attrs`] rewrites each into `SET "<marker>" TO <number>` and the binder
-/// (`ddl_function::take_attr_markers`) takes them out of `set_params` again.
-pub const FN_ATTR_COST: &str = "\0pgarbor function attribute cost";
-pub const FN_ATTR_ROWS: &str = "\0pgarbor function attribute rows";
-pub const FN_ATTR_LEAKPROOF: &str = "\0pgarbor function attribute leakproof";
-
-/// `CREATE [OR REPLACE] FUNCTION|PROCEDURE name (args) .. COST n | ROWS n | [NOT] LEAKPROOF ..`: see
-/// [`FN_ATTR_COST`]. Only the attribute words between the argument list and the body (`BEGIN`/`RETURN`)
-/// are looked at; `LEAKPROOF` becomes `1` and `NOT LEAKPROOF` `0`.
-pub(super) fn function_cost_attrs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// `CREATE [OR REPLACE] FUNCTION|PROCEDURE name (args) .. COST n | ROWS n | [NOT] LEAKPROOF ..`:
+/// rewrites each into `SET "<placeholder>" TO <number>` backed by a typed
+/// [`crate::table_layout::SyntaxMarker`] entry. Only the attribute words between the argument list
+/// and the body (`BEGIN`/`RETURN`) are looked at; `LEAKPROOF` becomes `1` and `NOT LEAKPROOF` `0`.
+pub(super) fn function_cost_attrs(
+    toks: Vec<TokenWithSpan>,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
@@ -133,8 +129,13 @@ pub(super) fn function_cost_attrs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
                 Some("BEGIN" | "RETURN") => break,
                 Some(w @ ("COST" | "ROWS")) => {
                     if let Some(Token::Number(n, _)) = sig.get(m + 1).map(|&i| &toks[i].token) {
-                        let marker = if w == "COST" { FN_ATTR_COST } else { FN_ATTR_ROWS };
-                        replace.push((sig[m], marker_set(marker, Token::Number(n.clone(), false))));
+                        let (placeholder, marker) = if w == "COST" {
+                            (crate::table_layout::FN_ATTR_COST_PLACEHOLDER, crate::table_layout::SyntaxMarker::FnAttrCost)
+                        } else {
+                            (crate::table_layout::FN_ATTR_ROWS_PLACEHOLDER, crate::table_layout::SyntaxMarker::FnAttrRows)
+                        };
+                        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry { span: toks[sig[m]].span, marker });
+                        replace.push((sig[m], marker_set(placeholder, Token::Number(n.clone(), false))));
                         remove.push(sig[m + 1]);
                         m += 1;
                     }
@@ -145,7 +146,11 @@ pub(super) fn function_cost_attrs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
                         remove.push(sig[m - 1]);
                     }
                     let flag = Token::Number(if negated { "0" } else { "1" }.to_string(), false);
-                    replace.push((sig[m], marker_set(FN_ATTR_LEAKPROOF, flag)));
+                    syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                        span: toks[sig[m]].span,
+                        marker: crate::table_layout::SyntaxMarker::FnAttrLeakproof,
+                    });
+                    replace.push((sig[m], marker_set(crate::table_layout::FN_ATTR_LEAKPROOF_PLACEHOLDER, flag)));
                 }
                 _ => {}
             }
@@ -300,14 +305,14 @@ pub(super) fn strip_legacy_operator_options(toks: Vec<TokenWithSpan>) -> Vec<Tok
     toks.into_iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t).collect()
 }
 
-/// Prefix of the synthetic type name that stands for a `rel.col%TYPE` reference (gram.y `GenericType` with
-/// `'%' TYPE_P`). sqlparser 0.63 cannot read the reference, so [`pct_type_refs`] turns it into one quoted
-/// identifier `<PCT_TYPE_MARKER><part>\u{1}<part>...` and `binder::types::resolve_data_type` resolves it.
-pub const PCT_TYPE_MARKER: &str = "\0pgarbor pct type ";
-
-/// `CREATE FUNCTION|PROCEDURE` parameter and return types written `name.name[.name]%TYPE`: see
-/// [`PCT_TYPE_MARKER`]. Unquoted parts are lower-cased like identifiers; quoted parts keep their text.
-pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// `CREATE FUNCTION|PROCEDURE` parameter and return types written `name.name[.name]%TYPE`:
+/// turns each into a quoted placeholder identifier backed by
+/// [`crate::table_layout::SyntaxMarker::PctType`]. Unquoted parts are lower-cased like identifiers;
+/// quoted parts keep their text.
+pub(crate) fn pct_type_refs(
+    toks: Vec<TokenWithSpan>,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
@@ -344,8 +349,16 @@ pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             continue;
         }
         parts.reverse();
-        let word = Word { value: format!("{PCT_TYPE_MARKER}{}", parts.join("\u{1}")), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+        let word = Word {
+            value: crate::table_layout::PCT_TYPE_PLACEHOLDER.to_string(),
+            quote_style: Some('"'),
+            keyword: Keyword::NoKeyword,
+        };
         let span = Span::new(toks[sig[start]].span.start, toks[sig[m + 1]].span.end);
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span,
+            marker: crate::table_layout::SyntaxMarker::PctType(parts),
+        });
         repl.push((sig[start], sig[m + 1], TokenWithSpan::new(Token::Word(word), span)));
     }
     if repl.is_empty() {
@@ -362,13 +375,13 @@ pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Name of the marker function that carries the `COLLATE` clause of `ALTER COLUMN ... TYPE`.
-pub const ALTER_TYPE_COLLATE_MARKER: &str = "\0pgarbor type collate";
-
 /// `ALTER TABLE ... ALTER [COLUMN] c [SET DATA] TYPE t COLLATE name [USING e]`: sqlparser has no
-/// place for the collation, so it moves into `USING "<marker>"(name [, e])`, which
-/// `binder::ddl_alter` unwraps.
-pub(super) fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// place for the collation, so it moves into `USING "<placeholder>"(name [, e])` backed by
+/// [`crate::table_layout::SyntaxMarker::AlterTypeCollate`], which `binder::ddl_alter_col_type` unwraps.
+pub(super) fn alter_column_type_collation(
+    toks: Vec<TokenWithSpan>,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> =
         (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -431,12 +444,17 @@ pub(super) fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<Token
                 (c + 1..head_end).filter_map(|n| sig.get(n).map(|&i| (toks[i].token.clone(), Some(toks[i].span)))).collect();
             drop.push((sig[c], sig[head_end - 1]));
             let space = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+            let marker_span = toks[sig[c]].span;
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: marker_span,
+                marker: crate::table_layout::SyntaxMarker::AlterTypeCollate,
+            });
             let marker = Token::Word(Word {
-                value: ALTER_TYPE_COLLATE_MARKER.to_string(),
+                value: crate::table_layout::ALTER_TYPE_COLLATE_PLACEHOLDER.to_string(),
                 quote_style: Some('"'),
                 keyword: Keyword::NoKeyword,
             });
-            let mut open = vec![(marker, None), (Token::LParen, None)];
+            let mut open = vec![(marker, Some(marker_span)), (Token::LParen, None)];
             open.extend(name);
             let has_using = word(head_end).as_deref() == Some("USING") && head_end + 1 < end;
             let at = sig.get(end).copied().unwrap_or_else(|| sig[end - 1] + 1);

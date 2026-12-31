@@ -262,7 +262,7 @@ pub(super) fn qualified_name(name: &ObjectName) -> String {
         .iter()
         .filter_map(|p| match p {
             ObjectNamePart::Identifier(id) => Some(ident_text(id)),
-            _ => None,
+            ObjectNamePart::Function(_) => None,
         })
         .collect();
     parts.join(".")
@@ -275,7 +275,7 @@ pub(super) fn bare_name(name: &ObjectName) -> String {
         .rev()
         .find_map(|p| match p {
             ObjectNamePart::Identifier(id) => Some(ident_text(id)),
-            _ => None,
+            ObjectNamePart::Function(_) => None,
         })
         .unwrap_or_default()
 }

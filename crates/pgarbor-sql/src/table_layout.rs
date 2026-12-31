@@ -12,7 +12,6 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::diag;
-use crate::parser_hier::PARTITION_COLUMN_MARKER;
 use crate::source::SourceMap;
 
 /// `INCLUDING` / `EXCLUDING` options of a LIKE clause (PG `TableLikeOption`).
@@ -527,7 +526,7 @@ fn element_list(
 }
 
 fn placeholder_type() -> Token {
-    Token::Word(Word { value: PARTITION_COLUMN_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword })
+    Token::Word(Word { value: PARTITION_COLUMN_PLACEHOLDER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword })
 }
 
 /// `strategy (item, ...)` at `k`; returns the index after it.

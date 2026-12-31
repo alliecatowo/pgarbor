@@ -152,7 +152,7 @@ pub(super) fn check_spec(
 ) -> Result<ConstraintSpec> {
     if let Expr::BinaryOp { left, right, .. } = expr
         && let (Expr::Identifier(marker), Expr::Identifier(column)) = (left.as_ref(), right.as_ref())
-            && marker.value == crate::parser::TABLE_NOT_NULL_MARKER {
+            && b.syntax_marker(marker.span) == Some(&crate::table_layout::SyntaxMarker::TableNotNull) {
                 let column = b.ident(column);
                 let mut spec = ConstraintSpec::new(ConstraintSpecKind::NotNull { column, no_inherit });
                 spec.name = name;

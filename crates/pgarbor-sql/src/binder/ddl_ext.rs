@@ -55,7 +55,7 @@ pub(super) fn type_as_qname(b: &mut Binder, dt: &DataType) -> Option<QName> {
                 .iter()
                 .filter_map(|p| match p {
                     ObjectNamePart::Identifier(i) => Some(i),
-                    _ => None,
+                    ObjectNamePart::Function(_) => None,
                 })
                 .collect();
             match parts.as_slice() {

@@ -43,9 +43,14 @@ fn cursor<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>, src: &
 
 /// Parse `CREATE [OR REPLACE] FUNCTION | PROCEDURE`. `tokens` went through the lexical passes and end with
 /// EOF; `raw` is the same chunk as tokenized, from which nested statements and expressions are staged.
-pub fn parse_create_routine(tokens: Vec<TokenWithSpan>, raw: &[TokenWithSpan], src: &SourceMap) -> Result<ExtraStatement> {
+pub fn parse_create_routine(
+    tokens: Vec<TokenWithSpan>,
+    raw: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<ExtraStatement> {
     let dialect = PostgreSqlDialect {};
-    let mut cx = cursor(&dialect, pct_type_refs(tokens), src)?;
+    let mut cx = cursor(&dialect, pct_type_refs(tokens, syntax_markers), src)?;
     cx.expect_word("CREATE")?;
     let or_replace = cx.word("OR");
     if or_replace {

@@ -213,7 +213,7 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
 /// The WHERE clause of UPDATE or DELETE: a condition, or `CURRENT OF cursor` (PG `transformCurrentOfExpr`).
 /// In PL/pgSQL the cursor may be a `refcursor` variable, which holds the cursor's name.
 fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> Result<BoundExpr> {
-    let Some(cursor) = current_of_cursor(e) else {
+    let Some(cursor) = current_of_cursor(b, e) else {
         return bind_boolean(b, e, ExprCtx::where_(), "WHERE");
     };
     if super::target_table::names_view(b, target)? {
@@ -233,11 +233,11 @@ fn bind_where(b: &mut Binder, e: &Expr, target_rt: u32, target: &ObjectName) -> 
     Ok(BoundExpr::new(ExprKind::CurrentOf(args), TypeId::BOOL))
 }
 
-/// The cursor of a marked `WHERE CURRENT OF` (`parser::CURRENT_OF_MARKER`).
-fn current_of_cursor(e: &Expr) -> Option<&Ident> {
+/// The cursor of a marked `WHERE CURRENT OF` (`SyntaxMarker::CurrentOf`).
+fn current_of_cursor<'a>(b: &Binder, e: &'a Expr) -> Option<&'a Ident> {
     let Expr::Function(f) = e else { return None };
     let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
-    if id.value != crate::parser::CURRENT_OF_MARKER {
+    if b.syntax_marker(id.span) != Some(&crate::table_layout::SyntaxMarker::CurrentOf) {
         return None;
     }
     let FunctionArguments::List(list) = &f.args else { return None };

@@ -6,13 +6,13 @@ use sqlparser::ast::{
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, ObjectName, TableAlias,
 };
 
-use super::from_rows::{bind_rows_from, builtin_unnest_name, is_marker_name, multi_array_unnest_members};
+use super::from_rows::{bind_rows_from, builtin_unnest_name, is_syntax_marker, multi_array_unnest_members};
+use crate::table_layout::SyntaxMarker;
 use super::{apply_column_aliases, check_database, composite_columns, register_entry};
 use crate::binder::context::{Binder, ExprCtx};
 use crate::binder::{expr_func, types};
 use crate::diag;
 use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, RangeColumn, RangeEntry, RangeFunction, RangeKind};
-use crate::parser;
 
 /// A table function in FROM (`f(args)`, `UNNEST(..)`, `t(args)` with a table-function argument
 /// list). Function calls here are implicitly LATERAL. Column naming follows PG
@@ -25,7 +25,7 @@ pub(super) fn bind_table_function(
     with_ordinality: bool,
     alias: Option<&TableAlias>,
 ) -> Result<FromItem> {
-    if is_marker_name(name, parser::ROWS_FROM_MARKER) {
+    if is_syntax_marker(b, name, &SyntaxMarker::RowsFrom) {
         return bind_rows_from(b, args.to_vec(), with_ordinality, alias);
     }
     if let Some(members) = multi_array_unnest_members(name, args) {
@@ -43,24 +43,25 @@ pub(super) fn bind_function_factor(
 ) -> Result<FromItem> {
     // PG `parser_errposition` at the function name of the FROM item.
     let pos = b.pos(name);
-    if is_marker_name(name, crate::parser_sqljson::SQLJSON_MARKER) {
+    if is_syntax_marker(b, name, &SyntaxMarker::SqlJson) {
         return bind_json_table(b, &args, with_ordinality, alias);
     }
-    if is_marker_name(name, crate::parser_xml::XML_MARKER) && crate::binder::expr_xml::is_table(&args) {
+    if is_syntax_marker(b, name, &SyntaxMarker::Xml) && crate::binder::expr_xml::is_table(&args) {
         return bind_xml_table(b, name, args, with_ordinality, alias);
     }
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
     let wrapped = match args.as_slice() {
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] if is_marker_name(name, crate::parser_from_expr::FROM_EXPR_MARKER) => {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] if is_syntax_marker(b, name, &SyntaxMarker::FromExpr) => {
             Some(e.clone())
         }
         _ => None,
     };
-    let (item_name, mut call) = match wrapped {
+    let (item_name, call) = match wrapped {
         // An expression written like a call (`CAST`, `SUBSTRING`, ..) is named as its output column would be.
         Some(e) => {
             let item_name = crate::binder::target::figure_colname(b, &e)?;
-            (item_name, crate::binder::expr::bind_expr(b, &e, ExprCtx::function_in_from())?)
+            let call = crate::binder::expr::bind_expr(b, &e, ExprCtx::function_in_from())?;
+            return wrap_expr_factor(b, item_name, call, with_ordinality, alias);
         }
         None => {
             let qn = b.qual(name)?;
@@ -82,6 +83,30 @@ pub(super) fn bind_function_factor(
             (qn.name, call)
         }
     };
+    finish_function_factor(b, item_name, call, pos, with_ordinality, alias, table_alias)
+}
+
+/// Wrap a bound expression (e.g. a bare SQL value function) as a FROM item.
+pub(super) fn wrap_expr_factor(
+    b: &mut Binder,
+    item_name: String,
+    call: BoundExpr,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+) -> Result<FromItem> {
+    finish_function_factor(b, item_name, call, None, with_ordinality, alias, None)
+}
+
+fn finish_function_factor(
+    b: &mut Binder,
+    item_name: String,
+    mut call: BoundExpr,
+    pos: Option<u32>,
+    with_ordinality: bool,
+    alias: Option<&TableAlias>,
+    table_alias: Option<String>,
+) -> Result<FromItem> {
+    let table_alias = table_alias.or_else(|| alias.map(|a| b.ident(&a.name)));
     let branch_columns = branch_table_columns(b, &mut call)?;
     let func_oid = match &call.kind {
         ExprKind::FuncCall(fc) => Some(fc.func),

@@ -369,7 +369,7 @@ fn check_recursive_clauses(b: &Binder, q: &Query) -> Result<()> {
 /// statement is the outermost one (data-modifying CTEs allowed). Uses `select::bind_query` for
 /// query bodies and `dispatch::bind_inner_statement` for DML bodies.
 pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<BoundCte>> {
-    let folded = cte_search::fold(with);
+    let folded = cte_search::fold(with, b.table_layout.as_ref());
     let written: &With = &folded;
     let written_names = bind_names(b, written)?;
     let n = written.cte_tables.len();

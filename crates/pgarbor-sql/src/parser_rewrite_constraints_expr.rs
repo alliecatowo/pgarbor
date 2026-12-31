@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// Marker identifier standing for a table constraint `NOT NULL column` inside `CHECK (marker + column)`.
-pub const TABLE_NOT_NULL_MARKER: &str = "\0pgarbor table not null";
-
 /// A column's `[CONSTRAINT n] NOT NULL NO INHERIT`, which sqlparser lacks, becomes the table constraint
 /// `[CONSTRAINT n] NOT NULL column NO INHERIT` behind that column (PG collects both in one list).
 pub(super) fn column_not_null_no_inherit(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
@@ -58,8 +55,12 @@ pub(super) fn column_not_null_no_inherit(toks: Vec<TokenWithSpan>) -> Vec<TokenW
 }
 
 /// PG 18 table constraint `[CONSTRAINT n] NOT NULL column [NO INHERIT] [NOT VALID]`, which sqlparser
-/// lacks, becomes a CHECK holding a marker. CREATE TABLE ignores `NOT VALID` there.
-pub(super) fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// lacks, becomes a CHECK holding a placeholder backed by
+/// [`crate::table_layout::SyntaxMarker::TableNotNull`]. CREATE TABLE ignores `NOT VALID` there.
+pub(super) fn mark_table_not_null(
+    toks: Vec<TokenWithSpan>,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let head: Vec<String> = (0..6).filter_map(word).collect();
@@ -107,11 +108,15 @@ pub(super) fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
             continue;
         };
         let span = toks[from].span;
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span,
+            marker: crate::table_layout::SyntaxMarker::TableNotNull,
+        });
         let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
         for token in [
             Token::make_word("CHECK", None),
             Token::LParen,
-            Token::make_word(TABLE_NOT_NULL_MARKER, Some('"')),
+            Token::make_word(crate::table_layout::TABLE_NOT_NULL_PLACEHOLDER, Some('"')),
             Token::Plus,
         ] {
             out.push(TokenWithSpan::new(token, span));

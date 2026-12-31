@@ -20,7 +20,7 @@ fn lex(sql: &str) -> Vec<TokenWithSpan> {
 
 fn run(sql: &str) -> Result<ExtraStatement> {
     let src = SourceMap::new(sql);
-    parse_extra(lex(sql), &src)
+    parse_extra(lex(sql), &src, &mut Vec::new())
 }
 
 #[test]

@@ -191,9 +191,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                         let [ObjectNamePart::Identifier(keyword)] = name.0.as_slice() else {
                             return Err(PgError::internal("binder: value function without a name"));
                         };
-                        let marker = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(crate::parser_from_expr::FROM_EXPR_MARKER))]);
-                        let value = FunctionArg::Unnamed(FunctionArgExpr::Expr(value_function_expr(name, keyword)));
-                        return bind_function_factor(b, &marker, vec![value], *with_ordinality, alias.as_ref());
+                        let value = value_function_expr(name, keyword);
+                        let item_name = crate::binder::target::figure_colname(b, &value)?;
+                        let call = crate::binder::expr::bind_expr(b, &value, super::context::ExprCtx::function_in_from())?;
+                        return self::from_func::wrap_expr_factor(b, item_name, call, *with_ordinality, alias.as_ref());
                     }
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));

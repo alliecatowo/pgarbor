@@ -87,25 +87,6 @@ pub(super) fn names_a_type(toks: &[TokenWithSpan], period: usize, close: usize) 
     }
 }
 
-/// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
-/// after `VARIADIC`). sqlparser 0.63 has no `VARIADIC expr` argument form, so [`mark_variadic_args`]
-/// rewrites the keyword into a synthetic named argument: a synthetic identifier containing a NUL,
-/// which PostgreSQL identifiers cannot contain. The binder recognizes it and clears it
-/// (`expr_func::variadic_call`).
-pub const VARIADIC_MARKER: &str = "\0pgarbor variadic";
-
-/// Name of the call that wraps the lower bound of `x BETWEEN SYMMETRIC low AND high` (PG `a_expr BETWEEN SYMMETRIC
-/// b_expr AND a_expr`). sqlparser 0.63 has no SYMMETRIC flag, so [`mark_between_symmetric`] drops the keyword and
-/// wraps the lower bound in `"<marker>"(low)`; `expr_ops::bind_between` unwraps it and builds the symmetric
-/// expansion. The name holds a NUL, which no PostgreSQL identifier can.
-pub const SYMMETRIC_MARKER: &str = "\0pgarbor symmetric";
-
-/// Name of the marker that stands for an unnamed `CREATE PROCEDURE` parameter (PG accepts
-/// `CREATE PROCEDURE p(integer)`, while sqlparser's `ProcedureParam` always has a name). Inserted by
-/// [`unnamed_procedure_params`] with the same technique as [`VARIADIC_MARKER`]; the binder maps it
-/// back to an empty parameter name (`ddl_function::create_procedure`).
-pub const UNNAMED_PARAM_MARKER: &str = "\0pgarbor unnamed";
-
 /// `COLLATION FOR (expr)` (PG gram.y `COLLATION FOR '(' a_expr ')'`) is parsed as the call `pg_collation_for(expr)`:
 /// sqlparser has no such form. The two keywords become one function name here, and the binder recognizes the
 /// name (`expr_func::bind_special_function`).

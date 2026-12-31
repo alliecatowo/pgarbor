@@ -415,7 +415,11 @@ pub(super) fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<Token
 /// - `mark_paren_star` runs before `parenthesize_operand_star`.
 /// - `values_quantified_operand` and `mark_parenthesized_set_operand` run before
 ///   `mark_quantified_operator`.
-pub(super) fn rewrite_expr_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+pub(super) fn rewrite_expr_tokens(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let toks = typed_literal_as_cast(toks, is_alias_prone_type).unwrap_or_else(|| toks.to_vec());
     let toks = at_local(toks);
     let toks = parenthesize_operator_subscripts(toks);
@@ -424,20 +428,20 @@ pub(super) fn rewrite_expr_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Re
     let toks = not_before_exists(toks);
     let toks = interval_precision_literals(toks);
     let toks = qualified_function_names(&substring_similar_args(&toks));
-    let toks = crate::parser_from_expr::mark(&toks);
-    let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
-    let toks = mark_variadic_args(&toks, src)?;
-    let toks = mark_between_symmetric(&toks);
+    let toks = crate::parser_from_expr::mark(&toks, syntax_markers);
+    let toks = crate::parser_xml::rewrite(&toks, src, syntax_markers)?.unwrap_or(toks);
+    let toks = mark_variadic_args(&toks, src, syntax_markers)?;
+    let toks = mark_between_symmetric(&toks, syntax_markers);
     let toks = trim_list_forms(&toks);
     let toks = collation_for_as_function(&toks);
     let toks = mark_negative_bit_length(&toks);
-    let toks = mark_json_unique_keys(&toks);
-    let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
-    let toks = mark_paren_star(&toks);
+    let toks = mark_json_unique_keys(&toks, syntax_markers);
+    let toks = crate::parser_sqljson::rewrite(&toks, src, syntax_markers)?.unwrap_or(toks);
+    let toks = mark_paren_star(&toks, syntax_markers);
     let toks = parenthesize_operand_star(toks);
     let toks = values_quantified_operand(&toks);
-    let toks = mark_parenthesized_set_operand(&toks);
-    let toks = mark_quantified_operator(&toks, src);
+    let toks = mark_parenthesized_set_operand(&toks, syntax_markers);
+    let toks = mark_quantified_operator(&toks, src, syntax_markers);
     Ok(toks)
 }
 
@@ -480,9 +484,9 @@ pub(super) fn parse_ast_tokens_with_alter(
     // Run before `rewrite_expr_tokens` so `mark_variadic_args` does not rewrite `VARIADIC` inside
     // a GRANT/REVOKE function signature.
     let toks = grant_signature_types(&toks, src)?;
-    let toks = rewrite_expr_tokens(&toks, src)?;
+    let toks = rewrite_expr_tokens(&toks, src, &mut syntax_markers)?;
     let toks = param_name_before_mode(&toks);
-    let toks = unnamed_procedure_params(&toks);
+    let toks = unnamed_procedure_params(&toks, &mut syntax_markers);
     let toks = bare_view_options(&toks);
     let (toks, no_targets_span) = select_into_targets(toks);
     alter_function_parallel_value(&toks)?;
@@ -491,12 +495,16 @@ pub(super) fn parse_ast_tokens_with_alter(
     let toks = routine_grant_as_function(&toks);
     let toks = all_column_privileges(&toks);
     let toks = qualified_domain_collation(&toks);
-    let toks = maintain_privilege_marker(&toks);
+    let toks = maintain_privilege_marker(&toks, &mut syntax_markers);
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
     let toks = notify_dollar_payload(&toks);
-    let toks = index_tablespace_clause(table_storage_clauses(&toks, src)?, src)?;
-    let toks = alter_column_type_collation(toks);
+    let toks = index_tablespace_clause(
+        table_storage_clauses(&toks, src, &mut syntax_markers)?,
+        src,
+        &mut syntax_markers,
+    )?;
+    let toks = alter_column_type_collation(toks, &mut syntax_markers);
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);
     if let Some(at) = begin_atomic_body(&toks) {
@@ -539,23 +547,23 @@ pub(super) fn parse_ast_tokens_with_alter(
         Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
-    let toks = mark_rows_from(&toks);
+    let toks = mark_rows_from(&toks, &mut syntax_markers);
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = strip_merge_target_star(toks);
     let toks = parenthesize_merge_join(toks);
     reject_truncate_identity_tail(&toks, src)?;
     let (toks, mut alter_ops) = mark_expression_alters(&toks, src)?;
-    let toks = mark_where_current_of(&toks, src)?;
+    let toks = mark_where_current_of(&toks, src, &mut syntax_markers)?;
     let toks = mark_using_alias(toks, src)?;
-    let toks = mark_cte_search_cycle(toks, src);
+    let toks = mark_cte_search_cycle(toks, src, &mut syntax_markers);
     let toks = mark_alter_constraint(toks, src, &mut alter_ops)?;
     let toks = crate::parser_hier::strip_alter_table_descendants(toks);
     let toks = column_not_null_no_inherit(toks);
-    let toks = mark_table_not_null(toks);
+    let toks = mark_table_not_null(toks, &mut syntax_markers);
     let toks = mark_set_access_method(toks, src, &mut alter_ops)?;
     reject_array_constructor_subscript(&toks, src)?;
-    let toks = mark_empty_select_list(toks);
+    let toks = mark_empty_select_list(toks, &mut syntax_markers);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
     reject_generated_by_default(&toks, src)?;
     let (toks, virtual_flags) = mark_virtual_generated(&toks);
@@ -586,6 +594,7 @@ pub(super) fn parse_ast_tokens_with_alter(
         return Err(diag::syntax_error_near(&near, src.char_pos(next.span.start)));
     }
     nesting::limit(&mut stmt)?;
+    strip_no_from_markers(&mut stmt, &syntax_markers);
     if let Some(names) = ctas_names {
         attach_ctas_column_names(&mut stmt, names);
     }
@@ -595,6 +604,33 @@ pub(super) fn parse_ast_tokens_with_alter(
     restore_virtual_generated(&mut stmt, &virtual_flags)?;
     restore_column_unique_nulls(&mut stmt, &unique_nulls)?;
     Ok((stmt, alter_ops, syntax_markers))
+}
+
+/// Remove synthetic placeholder `FROM` clauses added by `mark_empty_select_list`, matching strictly
+/// by exact token `Span` against `syntax_markers`.
+fn strip_no_from_markers(stmt: &mut Statement, syntax_markers: &[crate::table_layout::SyntaxMarkerEntry]) {
+    if !syntax_markers.iter().any(|e| e.marker == crate::table_layout::SyntaxMarker::NoFrom) {
+        return;
+    }
+    struct Strip<'a>(&'a [crate::table_layout::SyntaxMarkerEntry]);
+    impl sqlparser::ast::VisitorMut for Strip<'_> {
+        type Break = ();
+        fn pre_visit_select(&mut self, s: &mut sqlparser::ast::Select) -> std::ops::ControlFlow<()> {
+            let is_placeholder = |t: &sqlparser::ast::TableWithJoins| match &t.relation {
+                sqlparser::ast::TableFactor::Table { name, .. } => matches!(
+                    name.0.as_slice(),
+                    [sqlparser::ast::ObjectNamePart::Identifier(id)]
+                        if self.0.iter().any(|e| e.span == id.span && e.marker == crate::table_layout::SyntaxMarker::NoFrom)
+                ),
+                _ => false,
+            };
+            if s.from.first().is_some_and(is_placeholder) {
+                s.from.clear();
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let _ = sqlparser::ast::VisitMut::visit(stmt, &mut Strip(syntax_markers));
 }
 
 /// Whether `toks` parse as one statement with nothing after it (the statement path's own rule).

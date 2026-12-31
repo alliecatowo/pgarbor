@@ -68,8 +68,8 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
         match item {
             SelectItem::UnnamedExpr(e) => {
                 let pos = b.pos(e);
-                if let Some(inner) = star_marker_target(e) {
-                    // `(expr).*`: the parser marked the star (`crate::parser::STAR_MARKER`).
+                if let Some(inner) = star_marker_target(b, e) {
+                    // `(expr).*`: the parser marked the star (`SyntaxMarker::ParenStar`).
                     let kind = SelectItemQualifiedWildcardKind::Expr(inner);
                     let cols = bind_qualified_star(b, &kind, ec, pos)?;
                     push_star(b, &mut out, cols, pos)?;
@@ -132,13 +132,15 @@ fn note_calls(b: &mut Binder) -> Result<()> {
 }
 
 /// The expression a `(expr).*` select item expands: `e` is a field access whose last step is the parser's
-/// star marker (`crate::parser::STAR_MARKER`). `None` for every other expression.
-fn star_marker_target(e: &Expr) -> Option<Expr> {
+/// star marker (`SyntaxMarker::ParenStar`). `None` for every other expression.
+fn star_marker_target(b: &Binder, e: &Expr) -> Option<Expr> {
     let Expr::CompoundFieldAccess { root, access_chain } = e else {
         return None;
     };
     match access_chain.split_last() {
-        Some((AccessExpr::Dot(Expr::Identifier(id)), rest)) if id.value == crate::parser::STAR_MARKER => {
+        Some((AccessExpr::Dot(Expr::Identifier(id)), rest))
+            if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::ParenStar) =>
+        {
             if rest.is_empty() {
                 Some((**root).clone())
             } else {
@@ -443,9 +445,8 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
         Expr::Function(f) => match f.name.0.last().and_then(|p| p.as_ident()) {
             Some(id) => {
                 let n = plain_name(id);
-                // `JSON_OBJECTAGG(.. WITH UNIQUE KEYS)` carries a NUL-suffixed marker name (see the parser).
-                let n = super::expr_sqljson::column_name(f)
-                    .or_else(|| super::expr_xml::column_name(f))
+                let n = super::expr_sqljson::column_name(b, f)
+                    .or_else(|| super::expr_xml::column_name(b, f))
                     .unwrap_or_else(|| n.split('\0').next().unwrap_or_default().to_string());
                 // PG parses TRIM(x) as the function btrim.
                 if n == "trim" {

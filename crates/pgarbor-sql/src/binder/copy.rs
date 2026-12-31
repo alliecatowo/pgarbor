@@ -30,7 +30,6 @@ use crate::ir::{
     BoundCopy, BoundExpr, BoundQuery, BoundStatement, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget,
     TargetTable,
 };
-use crate::names::qual_name;
 
 /// A FORCE_* option: `*` or a list of column names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,7 +325,13 @@ fn lookup_copy_relation<'a>(
 ) -> Result<CopyRelation<'a>> {
     let env: &'a CatalogEnv = b.env;
     let pos = b.pos(name);
-    let qn = qual_name(name, b.src, pgarbor_types::TypeEnv::database_text(env).encoding, notices)?;
+    let qn = crate::names::qual_name_with_layout(
+        name,
+        b.src,
+        pgarbor_types::TypeEnv::database_text(env).encoding,
+        b.table_layout.as_ref(),
+        notices,
+    )?;
     if let Some(cat) = qn.catalog.as_deref()
         && cat != b.ctx.session.database.as_str() {
             let mut text = String::from(cat);
@@ -360,13 +365,17 @@ fn bind_rls_copy_query(b: &mut Binder, namespace: Oid, table: &str, columns: &[&
         .ok_or_else(|| PgError::internal("binder: COPY relation has no schema"))?;
     let list: Vec<String> = columns.iter().map(|c| quote(c)).collect();
     let sql = format!("SELECT {} FROM ONLY {}.{}", list.join(", "), quote(&schema), quote(table));
-    let crate::parser::Parsed::Ast(stmt) = crate::parser::parse_one(&sql)?.parsed else {
+    let raw = crate::parser::parse_one(&sql)?;
+    let crate::parser::Parsed::Ast(stmt) = raw.parsed else {
         return Err(PgError::internal("binder: COPY row-security query did not parse"));
     };
     let Statement::Query(q) = *stmt else {
         return Err(PgError::internal("binder: COPY row-security query is not a SELECT"));
     };
-    select::bind_query(b, &q, &QueryCtx { top_level: true, ..QueryCtx::default() })
+    let outer_layout = std::mem::replace(&mut b.table_layout, raw.table_layout);
+    let out = select::bind_query(b, &q, &QueryCtx { top_level: true, ..QueryCtx::default() });
+    b.table_layout = outer_layout;
+    out
 }
 
 /// Relation-kind checks of `BeginCopyTo` (TO) and `CopyFrom` (FROM).

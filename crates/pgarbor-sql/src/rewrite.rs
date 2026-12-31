@@ -79,7 +79,7 @@ use crate::binder::stored::{bind_stored_expr, row_type_of, store_again, table_ro
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::{deparse_stored_viewdef, deparse_viewdef};
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
-use crate::parser::{parse_expr_text, parse_one, Parsed};
+use crate::parser::{parse_one, Parsed};
 use crate::source::SourceMap;
 
 /// The rewriter handed to `CatalogTxn::rename_*` / `set_*_schema`.
@@ -352,11 +352,11 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         return Ok(new_sql);
     }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
-    let ast = parse_expr_text(&new_sql)?;
+    let (ast, markers) = crate::parser::parse_expr_with_markers(&new_sql)?;
     let bound = with_binder(&stored_names(env, &new_sql, depends_on), &new_sql, |b| {
         let row = owner.and_then(|oid| row_type_of(b, oid));
         table_row_scope(b, &stored_table_name(owner, change, &owner_name), &scope, row)?;
-        let bound = bind_expr(b, &ast, ExprCtx::check());
+        let bound = b.with_extra_markers(markers, |b| bind_expr(b, &ast, ExprCtx::check()));
         b.scopes.pop();
         bound
     })?;

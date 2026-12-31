@@ -296,7 +296,7 @@ pub(crate) fn alter_table_options(tokens: &[TokenWithSpan], src: &SourceMap, for
             Statement::AlterTable(at) => at.operations.len(),
             _ => return Err(fail_at_token(eof, src)),
         },
-        _ => return Err(fail_at_token(eof, src)),
+        Parsed::Extra(_) => return Err(fail_at_token(eof, src)),
     };
     if actual_ops != expected_ops {
         return Err(PgError::internal("mixed ALTER TABLE action count mismatch"));

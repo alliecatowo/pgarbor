@@ -36,7 +36,7 @@ pub struct BoundReturning {
 /// Bind a RETURNING list in the current (DML) scope; `target_rt` is the target's range entry.
 pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>, target_rt: u32) -> Result<BoundReturning> {
     let Some(items) = items else { return Ok(BoundReturning::default()) };
-    let (options, items) = split_options(items);
+    let (options, items) = split_options(items, b.table_layout.as_ref());
     let (mut old_rt, mut new_rt) = (0, 0);
     for option in &options {
         let pos = b.pos_span(option.keyword.span);

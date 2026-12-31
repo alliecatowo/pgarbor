@@ -241,7 +241,9 @@ fn bind_query_levels(b: &mut Binder, q: &Query, qctx: &QueryCtx, cte_base: usize
     }
     // The parser's placeholder WITH list on a parenthesized query is not a WITH clause.
     let with = q.with.as_ref().filter(|w| {
-        !w.cte_tables.iter().any(|cte| cte.alias.name.value == crate::parser::PARENTHESIZED_QUERY_MARKER)
+        !w.cte_tables
+            .iter()
+            .any(|cte| b.syntax_marker(cte.alias.name.span) == Some(&crate::table_layout::SyntaxMarker::ParenthesizedQuery))
     });
     let mut ctes = match with {
         Some(with) => cte::bind_with(b, with, qctx.top_level)?,
