@@ -168,7 +168,7 @@ pub fn parse_extra(
         };
     }
     if let Some(at) = ctas_execute(&tokens) {
-        return parse_ctas_execute(tokens, at, src);
+        return parse_ctas_execute(tokens, at, src, syntax_markers);
     }
     let head = head_words(&tokens);
     if starts_with(&head, &["ALTER", "SYSTEM"]) {

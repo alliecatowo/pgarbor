@@ -19,7 +19,7 @@ mod body;
 
 pub use body::routine_body;
 pub(super) use body::{is_string, reset_clause, set_clause, starts_assignment};
-use body::{raw_index, staged_select, sole_expr};
+use body::{raw_index, sole_expr, staged_select_with_layout};
 
 /// Is this chunk `CREATE [OR REPLACE] FUNCTION | PROCEDURE`?
 pub fn is_create_routine(tokens: &[TokenWithSpan]) -> bool {
@@ -61,7 +61,7 @@ pub fn parse_create_routine(
         cx.expect_word("FUNCTION")?;
     }
     let name = cx.object_name()?;
-    let params = param_list(&mut cx, Some(raw))?;
+    let params = param_list(&mut cx, Some(raw), Some(syntax_markers))?;
     // `RETURNS NULL ON NULL INPUT` is an attribute, not a result type.
     let returns = if !is_procedure && is_word(&cx.peek(), "RETURNS") && !is_word(&cx.p.peek_nth_token(1), "NULL") {
         cx.expect_word("RETURNS")?;
@@ -100,7 +100,7 @@ pub fn parse_alter_routine(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Resul
         RoutineKind::Routine
     };
     let name = cx.object_name()?;
-    let args = if matches!(cx.peek().token, Token::LParen) { Some(param_list(&mut cx, None)?) } else { None };
+    let args = if matches!(cx.peek().token, Token::LParen) { Some(param_list(&mut cx, None, None)?) } else { None };
     let action = alter_action(&mut cx)?;
     cx.finish()?;
     Ok(ExtraStatement::AlterRoutine(Box::new(AlterRoutine { kind, name, args, action })))
@@ -146,7 +146,11 @@ fn alter_action(cx: &mut Cx<'_>) -> Result<AlterRoutineAction> {
 // ---------------------------------------------------------------- parameters
 
 /// `( [func_arg [, ...]] )`. Defaults are part of the grammar only where `raw` is given.
-fn param_list(cx: &mut Cx<'_>, raw: Option<&[TokenWithSpan]>) -> Result<Vec<RoutineParam>> {
+fn param_list(
+    cx: &mut Cx<'_>,
+    raw: Option<&[TokenWithSpan]>,
+    mut syntax_markers: Option<&mut Vec<crate::table_layout::SyntaxMarkerEntry>>,
+) -> Result<Vec<RoutineParam>> {
     cx.expect_token(&Token::LParen)?;
     if cx.token(&Token::RParen) {
         return Ok(Vec::new());
@@ -155,7 +159,7 @@ fn param_list(cx: &mut Cx<'_>, raw: Option<&[TokenWithSpan]>) -> Result<Vec<Rout
         let mut param = func_arg(cx)?;
         if let Some(raw) = raw
             && (cx.word("DEFAULT") || cx.token(&Token::Eq)) {
-                param.default = Some(default_expr(cx, raw)?);
+                param.default = Some(default_expr(cx, raw, syntax_markers.as_deref_mut())?);
             }
         Ok(param)
     })?;
@@ -241,7 +245,11 @@ fn returns_clause(cx: &mut Cx<'_>) -> Result<RoutineReturns> {
 }
 
 /// The expression after `DEFAULT` or `=`: everything up to the `,` or `)` that ends the parameter.
-fn default_expr(cx: &mut Cx<'_>, raw: &[TokenWithSpan]) -> Result<Expr> {
+fn default_expr(
+    cx: &mut Cx<'_>,
+    raw: &[TokenWithSpan],
+    syntax_markers: Option<&mut Vec<crate::table_layout::SyntaxMarkerEntry>>,
+) -> Result<Expr> {
     let first = cx.peek();
     let mut depth = 0usize;
     loop {
@@ -260,7 +268,10 @@ fn default_expr(cx: &mut Cx<'_>, raw: &[TokenWithSpan]) -> Result<Expr> {
         return Err(cx.fail_at(&end));
     }
     let stmt = &raw[raw_index(raw, &first)?..raw_index(raw, &end)?];
-    let query = staged_select(stmt, None, Some(&end), cx.src)?;
+    let (query, layout) = staged_select_with_layout(stmt, None, Some(&end), cx.src)?;
+    if let (Some(dst), Some(layout)) = (syntax_markers, layout) {
+        dst.extend(layout.syntax_markers);
+    }
     sole_expr(&query, stmt, cx.src)
 }
 

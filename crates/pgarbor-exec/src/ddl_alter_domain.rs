@@ -7,7 +7,7 @@ use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::binder::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_sql::{parse_expr_text, SourceMap};
+use pgarbor_sql::{parse_expr_text, parse_expr_with_markers, SourceMap};
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::{enum_type, io, Datum, TypeEnv, TypeId};
 
@@ -110,8 +110,8 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&bctx, &src);
     table_expr_scope(&mut b, "domain", &[("value".to_string(), value_type)])?;
-    let parsed = parse_expr_text(sql)?;
-    let bound = bind_expr(&mut b, &parsed, ExprCtx::check())?;
+    let (parsed, markers) = parse_expr_with_markers(sql)?;
+    let bound = b.with_extra_markers(markers, |b| bind_expr(b, &parsed, ExprCtx::check()))?;
     columns_to_input_refs(bound)
 }
 

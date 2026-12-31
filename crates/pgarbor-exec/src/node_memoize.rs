@@ -136,6 +136,7 @@ impl MemoizeOp {
             self.bytes = self.bytes.saturating_sub(entry.bytes.saturating_sub(size));
             entry.bytes = size;
             entry.rows = EntryRows::default();
+            entry.complete = false;
         } else {
             self.entries.insert(key.clone(), Entry { bytes: size, used: now, ..Entry::default() });
             self.by_use.insert(now, key.clone());

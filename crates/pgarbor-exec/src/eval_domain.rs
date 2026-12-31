@@ -11,7 +11,7 @@ use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::expr::bind_expr;
 use pgarbor_sql::binder::stored::table_expr_scope;
 use pgarbor_sql::ir::{BoundExpr, CoerceToDomain};
-use pgarbor_sql::{parse_expr_text, SourceMap};
+use pgarbor_sql::{parse_expr_with_markers, SourceMap};
 use pgarbor_types::range::Range;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
@@ -324,8 +324,8 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
     table_expr_scope(&mut b, "domain", &[("value".to_string(), base)])?;
-    let parsed = parse_expr_text(sql)?;
-    let bound = bind_expr(&mut b, &parsed, ExprCtx::check())?;
+    let (parsed, markers) = parse_expr_with_markers(sql)?;
+    let bound = b.with_extra_markers(markers, |b| bind_expr(b, &parsed, ExprCtx::check()))?;
     b.scopes.pop();
     columns_to_input_refs(bound)
 }
@@ -456,5 +456,54 @@ mod tests {
         })
         .expect("null domain oid");
         assert_eq!(null_oid, Datum::Null);
+    }
+
+    #[test]
+    fn domain_check_preserves_syntax_markers() {
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let mut sym_dom = 0;
+        let mut json_dom = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            sym_dom = t.create_domain(&domain_spec(
+                "sym_range",
+                TypeId::INT4,
+                false,
+                Some(("sym_chk", "VALUE BETWEEN SYMMETRIC 10 AND 1")),
+            ))?;
+            json_dom = t.create_domain(&domain_spec(
+                "json_text",
+                TypeId::of(oids::TEXT),
+                false,
+                Some(("json_chk", "VALUE IS JSON")),
+            ))?;
+            Ok(())
+        })
+        .expect("create domains with marker CHECKs");
+
+        let ok_sym = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("5"), Datum::Oid(sym_dom), Datum::Int4(-1)])
+        })
+        .expect("5 is between symmetric 10 and 1");
+        assert_eq!(ok_sym, Datum::Int4(5));
+
+        let bad_sym = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("20"), Datum::Oid(sym_dom), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("20 fails symmetric check");
+        assert_eq!(bad_sym.sqlstate, SqlState::CHECK_VIOLATION);
+
+        let ok_json = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("{\"a\":1}"), Datum::Oid(json_dom), Datum::Int4(-1)])
+        })
+        .expect("valid json");
+        assert_eq!(ok_json, Datum::text("{\"a\":1}"));
+
+        let bad_json = with_exec(env, |ex| {
+            eval_domain_in(ex, &[Datum::text("not-json"), Datum::Oid(json_dom), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("invalid json fails check");
+        assert_eq!(bad_json.sqlstate, SqlState::CHECK_VIOLATION);
     }
 }

@@ -332,6 +332,12 @@ equatable_if_let = "deny"
 lossy_float_literal = "deny"
 enum_glob_use = "deny"
 range_plus_one = "deny"
+naive_bytecount = "deny"
+ref_as_ptr = "deny"
+unneeded_field_pattern = "deny"
+bool_to_int_with_if = "deny"
+rc_buffer = "deny"
+match_wildcard_for_single_variants = "deny"
 
 [profile.dev]
 debug = 0

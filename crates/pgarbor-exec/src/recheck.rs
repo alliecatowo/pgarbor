@@ -594,7 +594,7 @@ impl Join {
             Ok(partner)
         };
         match &self.params {
-            Some(_) if !lookup.outer => ex.with_outer(Rc::from(params.clone()), search),
+            Some(_) if !lookup.outer => ex.with_outer(Rc::from(params.as_slice()), search),
             _ => search(ex),
         }
     }

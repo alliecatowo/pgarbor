@@ -18,6 +18,43 @@ use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::trigger_stats::{Fired, FiredFor};
 
+/// Accumulates transition-table rows while open and freezes to an immutable `Arc<[Vec<Datum>]>` on first read.
+#[derive(Clone, Debug)]
+enum ChangeRows {
+    Open(Vec<Vec<Datum>>),
+    Frozen(Arc<[Vec<Datum>]>),
+}
+
+impl Default for ChangeRows {
+    fn default() -> Self {
+        Self::Open(Vec::new())
+    }
+}
+
+impl ChangeRows {
+    fn push(&mut self, row: Vec<Datum>) {
+        match self {
+            Self::Open(rows) => rows.push(row),
+            Self::Frozen(rows) => {
+                let mut next = rows.to_vec();
+                next.push(row);
+                *self = Self::Open(next);
+            }
+        }
+    }
+
+    fn freeze(&mut self) -> Arc<[Vec<Datum>]> {
+        match self {
+            Self::Open(rows) => {
+                let frozen: Arc<[Vec<Datum>]> = Arc::from(std::mem::take(rows));
+                *self = Self::Frozen(Arc::clone(&frozen));
+                frozen
+            }
+            Self::Frozen(rows) => Arc::clone(rows),
+        }
+    }
+}
+
 /// What one query did to one table with one kind of statement (PG `AfterTriggersTableData`): the rows
 /// its triggers' transition tables show, and whether its BEFORE STATEMENT triggers have run. Parts of
 /// the query that write the same table share an entry until a trigger has read its rows.
@@ -28,8 +65,8 @@ pub(crate) struct TableChange {
     before_fired: bool,
     /// A trigger has read the rows, so later changes go to a new entry.
     closed: bool,
-    old: Arc<Vec<Vec<Datum>>>,
-    new: Arc<Vec<Vec<Datum>>>,
+    old: ChangeRows,
+    new: ChangeRows,
 }
 
 /// The open entry of `StmtState::changes` for `table` and `event`, made on first use.
@@ -41,8 +78,8 @@ fn change_entry(cx: &mut ExecContext, table: Oid, event: TriggerEvent) -> usize 
             event,
             before_fired: false,
             closed: false,
-            old: Arc::default(),
-            new: Arc::default(),
+            old: ChangeRows::default(),
+            new: ChangeRows::default(),
         });
         changes.len() - 1
     })
@@ -73,10 +110,10 @@ pub(crate) fn record_change(
     let at = change_entry(cx, td.oid, event);
     let change = &mut cx.stmt.changes[at];
     if let Some(row) = old.filter(|_| keep_old) {
-        Arc::make_mut(&mut change.old).push(image(row));
+        change.old.push(image(row));
     }
     if let Some(row) = new.filter(|_| keep_new) {
-        Arc::make_mut(&mut change.new).push(image(row));
+        change.new.push(image(row));
     }
 }
 
@@ -595,9 +632,9 @@ pub(crate) fn fire_after(cx: &mut ExecContext, call: AfterTriggerCall<'_>) -> Re
     let mut readable = TransitionTables::default();
     if let Some(change) = tables.and_then(|i| cx.stmt.changes.get_mut(i)).filter(|_| has_transition_tables(&trigger)) {
         change.closed = true;
-        for (name, rows) in [(&trigger.old_table, &change.old), (&trigger.new_table, &change.new)] {
+        for (name, rows) in [(&trigger.old_table, &mut change.old), (&trigger.new_table, &mut change.new)] {
             if let Some(name) = name {
-                readable.0.push((name.clone(), TransitionTable { relation: table, rows: Arc::clone(rows) }));
+                readable.0.push((name.clone(), TransitionTable { relation: table, rows: rows.freeze() }));
             }
         }
     }

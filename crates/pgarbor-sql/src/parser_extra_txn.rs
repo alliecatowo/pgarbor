@@ -388,7 +388,12 @@ pub(super) fn ctas_execute(tokens: &[TokenWithSpan]) -> Option<usize> {
 
 /// Parse the two halves of `CREATE TABLE ... AS EXECUTE ...` (`at` is the `EXECUTE` token): the CREATE
 /// TABLE AS around a placeholder query, and the EXECUTE up to any trailing `WITH [NO] DATA`.
-pub(super) fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) -> Result<ExtraStatement> {
+pub(super) fn parse_ctas_execute(
+    tokens: Vec<TokenWithSpan>,
+    at: usize,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<ExtraStatement> {
     let sig: Vec<usize> = (at..tokens.len())
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
         .collect();
@@ -409,7 +414,9 @@ pub(super) fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &So
         head.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
         head.push(placeholder(Token::make_word("NULL", None)));
         head.push(placeholder(Token::EOF));
-        Some(Box::new(crate::parser::parse_ast_tokens(&head, src)?))
+        let (stmt, markers) = crate::parser::parse_ast_tokens_with_markers(&head, src)?;
+        syntax_markers.extend(markers);
+        Some(Box::new(stmt))
     } else {
         None
     };
@@ -420,7 +427,8 @@ pub(super) fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &So
     create.push(placeholder(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space)));
     create.extend(tokens[end..].iter().filter(|t| !matches!(t.token, Token::SemiColon)).cloned());
     // The CREATE half takes the same rewrites as any CREATE TABLE AS (a bare column-name list).
-    let create = crate::parser::parse_ast_tokens(&create, src)?;
+    let (create, markers) = crate::parser::parse_ast_tokens_with_markers(&create, src)?;
+    syntax_markers.extend(markers);
     let execute = tokens[at..end].to_vec();
     let one = |part: Vec<TokenWithSpan>| -> Result<sqlparser::ast::Statement> {
         let dialect = PostgreSqlDialect {};

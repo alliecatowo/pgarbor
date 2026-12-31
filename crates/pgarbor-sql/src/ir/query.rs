@@ -192,7 +192,7 @@ pub struct TransitionTable {
     /// The table whose rows these are.
     pub relation: Oid,
     /// One value per attribute of `relation`, dropped ones included.
-    pub rows: Arc<Vec<Vec<Datum>>>,
+    pub rows: Arc<[Vec<Datum>]>,
 }
 
 /// Special relations that are not tables.

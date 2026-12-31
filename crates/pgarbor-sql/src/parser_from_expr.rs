@@ -145,14 +145,17 @@ pub(crate) fn mark(toks: &[TokenWithSpan], syntax_markers: &mut Vec<SyntaxMarker
     let mut out = Vec::with_capacity(toks.len() + 3 * opens.len());
     for (i, t) in toks.iter().enumerate() {
         if opens.contains(&i) {
-            syntax_markers.push(SyntaxMarkerEntry { span: t.span, marker: SyntaxMarker::FromExpr });
+            // Use a zero-width synthetic span so the wrapper marker never collides with inner
+            // keyword markers (`Xml`, `SqlJson`, `JsonCtorUnique`, `JsonOutputFormat`) on `t.span`.
+            let wrap_span = Span::new(t.span.start, t.span.start);
+            syntax_markers.push(SyntaxMarkerEntry { span: wrap_span, marker: SyntaxMarker::FromExpr });
             let marker = Word {
                 value: FROM_EXPR_PLACEHOLDER.to_string(),
                 quote_style: Some('"'),
                 keyword: sqlparser::keywords::Keyword::NoKeyword,
             };
-            out.push(synth(Token::Word(marker), t.span));
-            out.push(synth(Token::LParen, t.span));
+            out.push(synth(Token::Word(marker), wrap_span));
+            out.push(synth(Token::LParen, wrap_span));
         }
         match &t.token {
             Token::Word(w) if set_aliases.contains(&i) => {

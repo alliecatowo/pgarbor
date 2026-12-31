@@ -458,7 +458,7 @@ pub(crate) use self::rewrite_ddl_fn::pct_type_refs;
 pub(crate) use self::rewrite_lex::{bare_word};
 pub(crate) use self::rewrite_targets_merge::{MergeInsertForms, merge_insert_overriding, CteOverriding};
 pub(crate) use self::rewrite_markers::{USING_ALIAS_MARKER, unexpected_token, unescape_marker_field};
-pub(crate) use self::rewrite_expr::{parse_ast_tokens};
+pub(crate) use self::rewrite_expr::parse_ast_tokens_with_markers;
 
 /// Parse text that must contain exactly ONE statement (used for re-binding stored view
 /// definitions, PREPARE inner text, EXECUTE of cached text): any other count is an internal error

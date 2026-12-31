@@ -181,7 +181,8 @@ impl Cycle {
     /// The TO and DEFAULT values as SQL, both of their common type, whose values can be told apart (PG `analyzeCTE`). CASE picks a
     /// common type from its ELSE before its THEN, so this spelling resolves TO first, as PG does.
     fn mark_values(&self, b: &mut Binder) -> Result<[String; 2]> {
-        let mut query = parse_query(&format!("SELECT {}, {}", self.to, self.default))?;
+        let (mut query, markers) = parse_query_with_markers(&format!("SELECT {}, {}", self.to, self.default))?;
+        rebase_markers_into(b, &mut query, markers);
         let mut values = Vec::with_capacity(2);
         let positions = [self.position, self.default_position];
         for (item, position) in select_of(&mut query)?.projection.iter().zip(positions) {
@@ -232,10 +233,6 @@ fn parse_query_with_markers(sql: &str) -> Result<(Query, Vec<SyntaxMarkerEntry>)
     }
 }
 
-fn parse_query(sql: &str) -> Result<Query> {
-    parse_query_with_markers(sql).map(|(q, _)| q)
-}
-
 /// Rebase marker spans produced by re-parsing synthetic SQL onto line-0 spans so they can never
 /// collide with real user-statement spans in `b.table_layout`.
 fn rebase_markers_into(b: &mut Binder<'_>, query: &mut Query, markers: Vec<SyntaxMarkerEntry>) {
@@ -259,10 +256,22 @@ fn rebase_markers_into(b: &mut Binder<'_>, query: &mut Query, markers: Vec<Synta
         layout.syntax_markers.push(SyntaxMarkerEntry { span: new_span, marker: entry.marker });
     }
     let _ = sqlparser::ast::visit_expressions_mut(query, |e| {
-        if let Expr::Identifier(id) = e
-            && let Some((_, new_span)) = remapped.iter().find(|(old, _)| *old == id.span) {
-                id.span = *new_span;
+        match e {
+            Expr::Identifier(id) => {
+                if let Some((_, new_span)) = remapped.iter().find(|(old, _)| *old == id.span) {
+                    id.span = *new_span;
+                }
             }
+            Expr::Function(f) => {
+                for part in &mut f.name.0 {
+                    if let sqlparser::ast::ObjectNamePart::Identifier(id) = part
+                        && let Some((_, new_span)) = remapped.iter().find(|(old, _)| *old == id.span) {
+                            id.span = *new_span;
+                        }
+                }
+            }
+            _ => {}
+        }
         std::ops::ControlFlow::<()>::Continue(())
     });
 }
@@ -526,22 +535,23 @@ impl Clauses {
         // A wildcard over the self reference would also expand the added columns, so it is expanded
         // to the item's own columns first. When `from_join` is true, `alias.*` covers all joined
         // tables and `hidden_from_star` already excludes the hidden SEARCH/CYCLE columns.
-        let self_columns = || -> Result<Vec<SelectItem>> {
+        let self_columns = |b: &mut Binder<'_>| -> Result<Vec<SelectItem>> {
             let visible = renamed.iter().chain(columns.iter().skip(renamed.len()));
             let list = visible.map(|c| format!("{}.{}", quote(&alias), quote(c))).collect::<Vec<_>>();
-            let mut q = parse_query(&format!("SELECT {}", list.join(", ")))?;
+            let (mut q, markers) = parse_query_with_markers(&format!("SELECT {}", list.join(", ")))?;
+            rebase_markers_into(b, &mut q, markers);
             Ok(std::mem::take(&mut select_of(&mut q)?.projection))
         };
         let single_self = matches!(select.from.as_slice(), [t] if t.joins.is_empty() && no_join(&t.relation));
         let mut projection = Vec::with_capacity(select.projection.len());
         for item in std::mem::take(&mut select.projection) {
             match &item {
-                SelectItem::Wildcard(_) if single_self => projection.extend(self_columns()?),
+                SelectItem::Wildcard(_) if single_self => projection.extend(self_columns(b)?),
                 SelectItem::Wildcard(_) => projection.push(item),
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
                     if !from_join && n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
                 {
-                    projection.extend(self_columns()?)
+                    projection.extend(self_columns(b)?)
                 }
                 _ => projection.push(item),
             }
@@ -614,15 +624,18 @@ impl Clauses {
         // the keys the term's own columns.
         if matches!(select.distinct, Some(Distinct::Distinct)) {
             let keys = (1..=columns.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-            let mut q = parse_query(&format!("SELECT DISTINCT ON ({keys}) 1"))?;
+            let (mut q, markers) = parse_query_with_markers(&format!("SELECT DISTINCT ON ({keys}) 1"))?;
+            rebase_markers_into(b, &mut q, markers);
             select.distinct = select_of(&mut q)?.distinct.take();
         }
         for sql in previous {
-            let mut q = parse_query(&sql)?;
+            let (mut q, markers) = parse_query_with_markers(&sql)?;
+            rebase_markers_into(b, &mut q, markers);
             select.projection.append(&mut select_of(&mut q)?.projection);
         }
         if let Some(sql) = stop {
-            let mut q = parse_query(&sql)?;
+            let (mut q, markers) = parse_query_with_markers(&sql)?;
+            rebase_markers_into(b, &mut q, markers);
             let Some(SelectItem::UnnamedExpr(cond)) = select_of(&mut q)?.projection.pop() else {
                 return Err(malformed());
             };

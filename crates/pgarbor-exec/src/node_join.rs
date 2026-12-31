@@ -155,12 +155,11 @@ impl NestLoop {
                 return Ok(());
             }
         };
-        let params: Vec<Datum> = if self.inner_params.is_empty() {
-            Vec::new()
+        let params: Rc<[Datum]> = if self.inner_params.is_empty() {
+            Rc::from([])
         } else {
-            eval_exprs(ex, &self.inner_params, &o)?
+            Rc::from(eval_exprs(ex, &self.inner_params, &o)?)
         };
-        let params: Rc<[Datum]> = Rc::from(params);
         let inner = &mut self.inner;
         let frame = Rc::clone(&params);
         // Without parameters the inner side is the same for every outer row, and can keep what it has buffered.

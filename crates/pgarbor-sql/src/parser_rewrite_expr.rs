@@ -450,6 +450,14 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     parse_ast_tokens_with_alter(toks, src).map(|(stmt, _, _)| stmt)
 }
 
+/// Like [`parse_ast_tokens`], also returning any typed syntax markers collected while parsing.
+pub(crate) fn parse_ast_tokens_with_markers(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> Result<(Statement, Vec<crate::table_layout::SyntaxMarkerEntry>)> {
+    parse_ast_tokens_with_alter(toks, src).map(|(stmt, _, markers)| (stmt, markers))
+}
+
 pub(super) fn parse_ast_tokens_with_alter(
     toks: &[TokenWithSpan],
     src: &SourceMap,

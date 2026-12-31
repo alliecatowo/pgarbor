@@ -241,3 +241,26 @@ fn parse_expr_with_markers_roundtrips_expression_markers() {
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 }
+
+#[test]
+fn from_expr_does_not_shadow_inner_sqljson_or_xml_markers() {
+    let (env, _) = pgarbor_catalog::testing::with_tables(&[]).unwrap();
+    let ctx = BindContext {
+        env: &env,
+        session: BindSession { database: String::new() },
+        io_config: pgarbor_types::IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    for sql in [
+        "SELECT * FROM JSON_VALUE('{\"a\":1}', '$.a')",
+        "SELECT * FROM XMLELEMENT(NAME a)",
+        "SELECT * FROM JSON_OBJECT('a': 1 WITH UNIQUE KEYS)",
+        "SELECT * FROM JSON_QUERY('{\"a\":[1,2]}', '$.a')",
+    ] {
+        let raw = parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        crate::binder::dispatch::bind_statement(&raw, &ctx)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}

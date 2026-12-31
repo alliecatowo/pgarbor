@@ -341,16 +341,7 @@ fn return_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &Sourc
 }
 
 /// Stage `SELECT <expr>`. The `SELECT` keyword takes the span `at`, or the start of the expression.
-pub(super) fn staged_select(
-    expr: &[TokenWithSpan],
-    at: Option<Span>,
-    next: Option<&TokenWithSpan>,
-    src: &SourceMap,
-) -> Result<Box<Query>> {
-    staged_select_with_layout(expr, at, next, src).map(|(q, _)| q)
-}
-
-fn staged_select_with_layout(
+pub(super) fn staged_select_with_layout(
     expr: &[TokenWithSpan],
     at: Option<Span>,
     next: Option<&TokenWithSpan>,

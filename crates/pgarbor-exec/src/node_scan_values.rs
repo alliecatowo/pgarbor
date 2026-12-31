@@ -119,7 +119,7 @@ impl RowSource for ValuesScanSource {
 
 /// Scan of a transition table (PG `nodeNamedtuplestorescan.c`): the rows travel with the plan.
 struct TransitionScanOp {
-    rows: std::sync::Arc<Vec<Row>>,
+    rows: std::sync::Arc<[Row]>,
     filter: Option<BoundExpr>,
     pos: usize,
     skipped: u32,
