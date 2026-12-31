@@ -229,6 +229,27 @@ Before deleting a project or closing an account, make a separate copy of the que
 
 Imports create new entries together. Existing queries, editor text and database rows stay unchanged. Nothing runs. If another tab changes the project, fills the library or uses the same title, refresh the list and review again. After a connection error, check the list before retrying. Review the active database and branch before running any restored SQL.
 
+#### Recover saved SQL without signing in
+
+Visit [Check a backup](/console/recovery) and expand **Recover saved queries**. Choose the encrypted library and its private key, then **Open library locally**. Search titles or SQL. **Download selected SQL** saves one statement. **Download all as JSON** keeps every title and statement, even when search hides some entries. Both downloads are plaintext.
+
+To try a query on a database backup, open the database on the same page using its own key if encrypted. Expand **Query backup locally**, pick a branch and choose **Load selected query**. Check the SQL before choosing **Run locally**. Each run starts from the original file and discards writes. **Clear backup and results** clears both files and the local editor from the page. Copies you downloaded remain on disk.
+
+**Without the website.** Prepare a trusted PGArbor checkout and its console dependencies before going offline. From the repository root, run this once while connected.
+
+```sh
+mise install
+mise exec -- pnpm --dir console install --frozen-lockfile
+```
+
+Use a new directory outside your repository for the plaintext files. Pass the path to your key file. Keep the key contents out of shell history.
+
+```sh
+mise run recover-queries -- "$HOME/backups/pgarbor-queries.json.age" "$HOME/keys/library.key" "$HOME/recovered-sql"
+```
+
+The command verifies and decrypts the library locally, then writes numbered files such as `01.sql` and an `index.json` that pairs each filename with its title. Existing directories are refused. No database connection is needed and no SQL executes.
+
 #### Compare two branches
 
 Which sales channels gained tickets after a change? With two saved branches, open the updated branch in Cloud SQL and paste the festival query above.

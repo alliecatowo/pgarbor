@@ -12,19 +12,20 @@ export default function RecoveryPage() {
           Check a backup
         </h1>
         <p className="mt-3 text-sm text-muted-foreground">
-          Open a trusted PGArbor backup up to 1 MiB, inspect its branches and
-          query your data. Your file, recovery key and SQL stay in this tab. No
-          account required.
+          Recover saved SQL, inspect a database or use both together. Open
+          trusted backups up to 1 MiB each. Files and keys stay in this tab
+          unless you download a copy. No account required.
         </p>
       </header>
       <Recovery />
       <p className="text-sm text-muted-foreground">
-        To restore to the cloud,{" "}
+        To restore a database to the cloud,{" "}
         <a className="underline" href="/console">
           sign in
         </a>{" "}
         with an empty project slot and choose <b>Restore from backup</b>. You’ll
-        select the file again.
+        select the file again. For saved queries, use Cloud SQL → Saved queries
+        → Back up or restore queries.
       </p>
     </main>
   );

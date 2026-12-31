@@ -2,13 +2,12 @@
 "use client";
 import { useState } from "react";
 import { LockKeyhole, FileKey, ArchiveRestore } from "lucide-react";
-import { download, encryptor, newKey, unlock } from "@/lib/age-files";
+import { download, encryptor, newKey } from "@/lib/age-files";
+import { format, readArchive, type Entry } from "@/lib/query-archive";
 import { titleKey, validLibrary } from "@/lib/query-library.mjs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
-const format = "pgarbor-saved-queries-v1";
-export type Entry = { title: string; statement: string };
 type Item = Entry & { include: boolean };
 
 export function QueryArchive({
@@ -80,29 +79,10 @@ export function QueryArchive({
   async function inspect() {
     if (!backup || !key) return;
     preview([]);
-    if (!backup.size || backup.size > 1048576)
-      throw Error("Choose an encrypted query library up to 1 MiB.");
-    const file = await unlock(backup, key);
-    try {
-      const value = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(
-          await file.arrayBuffer(),
-        ),
-      );
-      if (value?.format !== format || !validLibrary(value.queries))
-        throw Error();
-      preview(
-        value.queries.map(({ title, statement }: Entry) => ({
-          title: title.trim(),
-          statement,
-          include: !taken.has(titleKey(title)),
-        })),
-      );
-    } catch {
-      throw Error(
-        "Choose a valid PGArbor query library. Database backups open in Back up & verify.",
-      );
-    }
+    const entries = await readArchive(backup, key);
+    preview(
+      entries.map((q) => ({ ...q, include: !taken.has(titleKey(q.title)) })),
+    );
   }
   function discard() {
     preview([]);

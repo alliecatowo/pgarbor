@@ -2,7 +2,8 @@
 "use client";
 import { useState } from "react";
 import { Bookmark, Download, Plus, Trash2 } from "lucide-react";
-import { QueryArchive, type Entry } from "./query-archive";
+import type { Entry } from "@/lib/query-archive";
+import { QueryArchive } from "./query-archive";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import {

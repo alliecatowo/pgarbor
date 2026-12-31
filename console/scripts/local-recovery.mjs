@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkOffline, checkLibrary } from "./recovery-library-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -14,6 +15,7 @@ import init, {
   save_image,
 } from "../../demo/web/pkg/pgarbor_wasm.js";
 
+await checkOffline();
 await init({
   module_or_path: readFileSync(
     new URL("../../demo/web/pkg/pgarbor_wasm_bg.wasm", import.meta.url),
@@ -73,6 +75,8 @@ try {
       )
         unexpected++;
     });
+    await checkLibrary(page, file);
+    expect(downloads).toBe(0);
     const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
     const artifact = file("project.pga.age", encrypted);
     const manifest = (props = {}) =>
@@ -123,7 +127,10 @@ try {
     ).toBeVisible();
     await page.getByText("Encrypted file SHA-256").click();
     await expect(page.getByText(hash(encrypted))).toBeVisible();
-    await page.getByText("Query backup locally").click();
+    await page
+      .locator("summary")
+      .filter({ hasText: "Query backup locally" })
+      .click();
     const run = page.getByRole("button", { name: "Run locally" });
     const editor = page.getByLabel("Backup SQL");
     const cell = page.locator("td");
@@ -133,6 +140,23 @@ try {
     await expect(cell).toHaveCount(0);
     await run.click();
     await expect(cell).toHaveText("42");
+    const load = page.getByRole("button", { name: "Load selected query" });
+    await load.click();
+    await expect(cell).toHaveCount(0);
+    await expect(editor).toContainText("AS shifted");
+    await run.click();
+    await expect(cell).toHaveText("52");
+    await page.getByLabel("Search recovered queries").fill("");
+    await page.getByRole("button", { name: "Update draft" }).click();
+    page.once("dialog", (d) => d.dismiss());
+    await load.click();
+    await expect(editor).toContainText("AS shifted");
+    await expect(cell).toHaveText("52");
+    page.once("dialog", (d) => d.accept());
+    await load.click();
+    await expect(cell).toHaveCount(0);
+    await run.click();
+    await expect(cell).toHaveText("900");
     await editor.fill("UPDATE recovery_test SET id=97 RETURNING id;");
     await editor.press("Control+Enter");
     await expect(cell).toHaveText("97");
@@ -158,6 +182,8 @@ try {
     await page.getByText("Clear backup and results").click();
     await expect(cell).toHaveCount(0);
     await expect(page.getByText("Opened locally")).toHaveCount(0);
+    await expect(page.getByText("Update draft")).toHaveCount(0);
+    await expect(load).toHaveCount(0);
     await input.setInputFiles(file("backup.pga", image));
     await expect(page.getByText("Opened locally")).toBeVisible();
     await expect(page.getByText("Export decrypted database")).toHaveCount(0);
