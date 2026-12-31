@@ -150,10 +150,17 @@ fn empty_config_digest_matches_oci_spec() {
 }
 
 #[test]
-fn tls_fails_closed_auth_validated_and_redacted() {
-    let err = OciObjectStore::new(OciConfig::new("https://registry.example.com", "pgarbor/db", "latest")).unwrap_err();
-    assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-    assert!(err.detail.as_deref().unwrap_or("").contains("OCI-TLS"));
+fn https_endpoint_auth_validated_and_redacted() {
+    let https_store = OciObjectStore::new(OciConfig::new("https://registry.example.com", "pgarbor/db", "latest")).expect("https accepted");
+    assert!(https_store.ep.is_tls);
+    assert_eq!(https_store.ep.inner.port, 443);
+    assert_eq!(https_store.ep.inner.host_header, "registry.example.com");
+
+    let https_v6 = parse_oci_endpoint("https://[::1]:8443/prefix").expect("https ipv6");
+    assert!(https_v6.is_tls);
+    assert_eq!(https_v6.inner.port, 8443);
+    assert_eq!(https_v6.inner.host_header, "[::1]:8443");
+    assert_eq!(https_v6.inner.base_path, "/prefix");
 
     let mut cfg = OciConfig::new("http://127.0.0.1:5000", "pgarbor/db", "v1.0");
     cfg.auth = Some(OciAuth::Bearer { token: "SUPERSECRET_TOKEN".into() });
@@ -187,11 +194,24 @@ fn tls_fails_closed_auth_validated_and_redacted() {
         assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000", "pgarbor/db", bad_tag)).is_err());
     }
 
-    let ep = parse_http_endpoint("http://127.0.0.1:5000", "OCI", "OCI-TLS").expect("ep");
+    let ep = parse_oci_endpoint("http://127.0.0.1:5000").expect("ep");
+    let ep_tls = parse_oci_endpoint("https://127.0.0.1:5000").expect("ep tls");
     let uploads = "/v2/pgarbor/db/blobs/uploads/";
     let hex = "a".repeat(64);
-    assert!(resolve_upload_location("https://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1", &ep, uploads, &hex).unwrap_err().detail.as_deref().unwrap_or_default().contains("OCI-TLS"));
+    assert!(resolve_upload_location("https://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1", &ep, uploads, &hex).is_err());
+    assert!(resolve_upload_location("http://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1", &ep_tls, uploads, &hex).is_err());
+    assert_eq!(
+        resolve_upload_location("https://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1", &ep_tls, uploads, &hex).unwrap(),
+        format!("/v2/pgarbor/db/blobs/uploads/1?digest=sha256:{hex}")
+    );
+    assert!(resolve_upload_location("https://evil.example.com:5000/v2/pgarbor/db/blobs/uploads/1", &ep_tls, uploads, &hex).is_err());
     assert!(resolve_upload_location("http://evil.example.com:5000/v2/pgarbor/db/blobs/uploads/1", &ep, uploads, &hex).is_err());
+
+    let mut bad_ca_cfg = OciConfig::new("https://127.0.0.1:443", "pgarbor/db", "latest");
+    bad_ca_cfg.sslrootcert = Some(PathBuf::from("/nonexistent/pgarbor-missing-ca.pem"));
+    bad_ca_cfg.max_retries = 0;
+    let err = OciObjectStore::new(bad_ca_cfg).unwrap().head_blob(&hex).unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
 }
 
 #[test]
@@ -319,7 +339,7 @@ fn endpoint_path_and_upload_location_hardening() {
     assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000/oci/a%2Db", "pgarbor/db", "latest")).is_ok());
 
     // B-P2-1: resolve_upload_location rejects //, \, existing digest=, wrong prefix, traversal, query authority trick.
-    let ep = parse_http_endpoint("http://127.0.0.1:5000", "OCI", "OCI-TLS").expect("ep");
+    let ep = parse_oci_endpoint("http://127.0.0.1:5000").expect("ep");
     let uploads = "/v2/pgarbor/db/blobs/uploads/";
     let hex = "a".repeat(64);
     assert_eq!(

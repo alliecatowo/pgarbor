@@ -1,10 +1,11 @@
 //! `pgarbor pull`: pull schema and rows from a PostgreSQL / PGArbor server into a fresh `.pga`
 //! file, optionally sampling rows and scrubbing PII with deterministic TOML masking rules.
-use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pgarbor::{Database, SessionOptions};
 use pgarbor_wire::client::WireClient;
+use pgarbor_wire::tls_client::{SslMode, TlsClientOptions};
 use serde::Serialize;
 
 use crate::cli::PullArgs;
@@ -50,6 +51,8 @@ pub struct SourceUrl {
     pub port: u16,
     pub database: String,
     pub unix_dir: Option<PathBuf>,
+    pub sslmode: SslMode,
+    pub sslrootcert: Option<PathBuf>,
 }
 
 impl SourceUrl {
@@ -110,6 +113,8 @@ impl SourceUrl {
 
         let mut port_override: Option<u16> = None;
         let mut unix_dir: Option<PathBuf> = None;
+        let mut sslmode = SslMode::Prefer;
+        let mut sslrootcert: Option<PathBuf> = None;
         if let Some(q) = query {
             for pair in q.split('&').filter(|p| !p.is_empty()) {
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -124,15 +129,13 @@ impl SourceUrl {
                         port_override = Some(p);
                     }
                     "sslmode" => {
-                        let mode = val.to_ascii_lowercase();
-                        if mode != "disable" {
-                            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
-                                "PULL-TLS",
-                                format!(
-                                    "sslmode={val} is not supported by pgarbor pull (WireClient is plaintext-only); pass sslmode=disable for trusted local or tunneled connections"
-                                ),
-                            )));
+                        sslmode = SslMode::parse(&val).map_err(|e| CliError::usage(e.message.clone()))?;
+                    }
+                    "sslrootcert" => {
+                        if val.is_empty() {
+                            return Err(CliError::usage("invalid empty sslrootcert in --from URL"));
                         }
+                        sslrootcert = Some(PathBuf::from(val));
                     }
                     _ => {}
                 }
@@ -160,6 +163,8 @@ impl SourceUrl {
             port,
             database,
             unix_dir,
+            sslmode,
+            sslrootcert,
         })
     }
 
@@ -184,6 +189,12 @@ impl SourceUrl {
 
     fn connect(&self) -> CliResult<WireClient> {
         if let Some(dir) = &self.unix_dir {
+            if matches!(self.sslmode, SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull) {
+                return Err(CliError::usage(format!(
+                    "sslmode={} is not supported for Unix-domain socket connections",
+                    self.sslmode.as_str()
+                )));
+            }
             let sock = dir.join(format!(".s.PGSQL.{}", self.port));
             return WireClient::connect_unix(
                 &sock,
@@ -193,16 +204,21 @@ impl SourceUrl {
             )
             .map_err(CliError::from);
         }
-        let lookup = format!("{}:{}", self.host, self.port);
-        let addr = lookup
-            .to_socket_addrs()
-            .map_err(|e| CliError::io(&format!("could not resolve \"{}\"", self.host), &e))?
-            .next()
-            .ok_or_else(|| {
-                CliError::failure(format!("could not resolve host \"{}\"", self.host))
-            })?;
-        WireClient::connect_tcp(addr, &self.user, &self.database, self.password.as_deref())
-            .map_err(CliError::from)
+        let opts = TlsClientOptions {
+            sslmode: self.sslmode,
+            root_cert: self.sslrootcert.clone(),
+            server_name: None,
+            timeout: Duration::from_secs(10),
+        };
+        WireClient::connect_host_tls(
+            &self.host,
+            self.port,
+            &self.user,
+            &self.database,
+            self.password.as_deref(),
+            &opts,
+        )
+        .map_err(CliError::from)
     }
 }
 
@@ -629,17 +645,48 @@ mod tests {
     }
 
     #[test]
-    fn url_strips_fragment_before_query_and_rejects_tls_sslmode() {
+    fn url_strips_fragment_before_query_and_parses_tls_sslmode() {
         let u = SourceUrl::parse("postgres://alice@127.0.0.1/app?port=5434&sslmode=disable#section")
             .expect("fragment stripped before query");
         assert_eq!(u.port, 5434);
         assert_eq!(u.database, "app");
+        assert_eq!(u.sslmode, SslMode::Disable);
+        assert_eq!(u.sslrootcert, None);
 
-        for mode in ["prefer", "allow", "require", "verify-ca", "verify-full"] {
-            let err = SourceUrl::parse(&format!("postgres://alice@127.0.0.1/app?sslmode={mode}#frag"))
-                .expect_err("non-disable sslmode must fail");
-            assert_eq!(err.sqlstate.as_deref(), Some("0A000"), "mode={mode}");
+        let def = SourceUrl::parse("postgres://alice@127.0.0.1/app").expect("default sslmode");
+        assert_eq!(def.sslmode, SslMode::Prefer);
+
+        for (raw, expected) in [
+            ("prefer", SslMode::Prefer),
+            ("require", SslMode::Require),
+            ("verify-ca", SslMode::VerifyCa),
+            ("verify-full", SslMode::VerifyFull),
+            ("VERIFY-FULL", SslMode::VerifyFull),
+        ] {
+            let parsed = SourceUrl::parse(&format!(
+                "postgres://alice:pw@127.0.0.1/app?sslmode={raw}&sslrootcert=%2Fetc%2Fca.pem#frag"
+            ))
+            .expect("valid sslmode");
+            assert_eq!(parsed.sslmode, expected, "raw={raw}");
+            assert_eq!(parsed.sslrootcert, Some(PathBuf::from("/etc/ca.pem")));
+            assert!(!parsed.redacted().contains("pw"));
         }
+
+        for bad in ["allow", "bogus", ""] {
+            let err = SourceUrl::parse(&format!("postgres://alice@127.0.0.1/app?sslmode={bad}#frag"))
+                .expect_err("invalid sslmode must fail");
+            assert_eq!(err.exit, Exit::USAGE, "bad={bad}");
+        }
+
+        let empty_ca = SourceUrl::parse("postgres://alice@127.0.0.1/app?sslrootcert=")
+            .expect_err("empty sslrootcert must fail");
+        assert_eq!(empty_ca.exit, Exit::USAGE);
+
+        let unix_req = SourceUrl::parse("postgres://pg@/dev?host=/var/run/pg&sslmode=require").expect("parse unix");
+        let Err(err) = unix_req.connect() else {
+            panic!("unix tls must be rejected");
+        };
+        assert_eq!(err.exit, Exit::USAGE);
     }
 
     #[test]

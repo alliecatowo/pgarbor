@@ -11,6 +11,7 @@ pub enum Stream {
     Memory { input: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>, output: std::sync::Arc<std::sync::Mutex<Vec<u8>>> },
     Tcp(TcpStream),
     Tls { socket: TcpStream, state: std::sync::Arc<std::sync::Mutex<rustls::ServerConnection>> },
+    TlsClient(Box<crate::tls_client::TlsStream>),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
@@ -51,6 +52,7 @@ impl Stream {
             Stream::Memory { input, output } => Ok(Stream::Memory { input: input.clone(), output: output.clone() }),
             Stream::Tcp(s) => Ok(Stream::Tcp(s.try_clone()?)),
             Stream::Tls { socket, state } => Ok(Stream::Tls { socket: socket.try_clone()?, state: state.clone() }),
+            Stream::TlsClient(_) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot clone client TLS stream")),
             #[cfg(unix)]
             Stream::Unix(s) => Ok(Stream::Unix(s.try_clone()?)),
         }
@@ -62,6 +64,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_read_timeout(d),
+            Stream::TlsClient(s) => s.set_read_timeout(d),
             #[cfg(unix)]
             Stream::Unix(s) => s.set_read_timeout(d),
         }
@@ -72,6 +75,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_write_timeout(d),
+            Stream::TlsClient(s) => s.set_write_timeout(d),
             #[cfg(unix)]
             Stream::Unix(s) => s.set_write_timeout(d),
         }
@@ -82,6 +86,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.set_nodelay(on),
+            Stream::TlsClient(s) => s.set_nodelay(on),
             #[cfg(unix)]
             Stream::Unix(_) => Ok(()),
         }
@@ -92,6 +97,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { .. } => Ok(()),
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.shutdown(Shutdown::Both),
+            Stream::TlsClient(s) => s.shutdown(Shutdown::Both),
             #[cfg(unix)]
             Stream::Unix(s) => s.shutdown(Shutdown::Both),
         }
@@ -128,6 +134,25 @@ impl Stream {
                     ),
                 }
             }
+            Stream::TlsClient(s) => {
+                let sock = s.socket();
+                if sock.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let _guard = RestoreBlocking(sock);
+                let mut byte = [0u8; 1];
+                match sock.peek(&mut byte) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(e) => matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::NotConnected
+                    ),
+                }
+            }
             #[cfg(unix)]
             Stream::Unix(_) => false,
         }
@@ -136,6 +161,7 @@ impl Stream {
     pub fn local_addr(&self) -> Option<SocketAddr> {
         match self {
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.local_addr().ok(),
+            Stream::TlsClient(s) => s.local_addr().ok(),
             _ => None,
         }
     }
@@ -144,6 +170,7 @@ impl Stream {
             #[cfg(test)]
             Stream::Memory { .. } => PeerInfo { addr: None, is_unix: true },
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => PeerInfo { addr: s.peer_addr().ok(), is_unix: false },
+            Stream::TlsClient(s) => PeerInfo { addr: s.peer_addr().ok(), is_unix: false },
             #[cfg(unix)]
             Stream::Unix(_) => PeerInfo { addr: None, is_unix: true },
         }
@@ -164,6 +191,7 @@ impl Read for Stream {
                 let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
                 rustls::Stream::new(&mut *session, socket).read(buf)
             }
+            Stream::TlsClient(s) => s.read(buf),
             #[cfg(unix)]
             Stream::Unix(s) => s.read(buf),
         }
@@ -180,6 +208,7 @@ impl Write for Stream {
                 let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
                 rustls::Stream::new(&mut *session, socket).write(buf)
             }
+            Stream::TlsClient(s) => s.write(buf),
             #[cfg(unix)]
             Stream::Unix(s) => s.write(buf),
         }
@@ -193,6 +222,7 @@ impl Write for Stream {
                 let mut session = state.lock().map_err(|_| std::io::Error::other("TLS session unavailable"))?;
                 rustls::Stream::new(&mut *session, socket).flush()
             }
+            Stream::TlsClient(s) => s.flush(),
             #[cfg(unix)]
             Stream::Unix(s) => s.flush(),
         }
