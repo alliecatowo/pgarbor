@@ -14,7 +14,7 @@ pub(super) fn run_branch_meta(
     arg: &str,
 ) -> Result<MetaOutcome, CliError> {
     let words = shell_echo::words(&interpolate(arg, &settings.variables));
-    let current = session.branch_name().to_owned();
+    let current = session.branch_name().clone();
     let Some((sub, rest)) = words.split_first() else {
         ctx.out_line(&format!("Branch: {current}"));
         return Ok(MetaOutcome::Continue);

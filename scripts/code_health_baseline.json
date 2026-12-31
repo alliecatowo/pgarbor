@@ -35,8 +35,8 @@
     },
     "large_functions": {},
     "packaging_version_drift": [],
-    "parser_nul_markers": 75,
-    "parser_rs_loc": 549,
+    "parser_nul_markers": 56,
+    "parser_rs_loc": 531,
     "unchecked_abs_count": 24,
     "unchecked_abs_files": [
       "crates/pgarbor-exec/src/vector_index_hnsw_mem.rs",
@@ -53,7 +53,7 @@
       "crates/pgarbor-types/src/scalar/float_ops.rs",
       "crates/pgarbor-types/src/xml/xpath.rs"
     ],
-    "unimplemented_sites": 240,
+    "unimplemented_sites": 239,
     "unsafe_sites": 214
   },
   "schema_version": 1

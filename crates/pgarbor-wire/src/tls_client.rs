@@ -213,6 +213,41 @@ pub fn connect_tls_tcp(
     perform_handshake(tcp, config, server_name, remaining()?)
 }
 
+/// Validates HTTP TLS configuration (including `root_cert` PEM loading) before network I/O.
+pub fn validate_http_tls_config(
+    host: &str,
+    root_cert: Option<&Path>,
+    verify_hostname: bool,
+    verify_ca: bool,
+) -> Result<()> {
+    if verify_hostname && !verify_ca {
+        return Err(invalid("TLS hostname verification requires CA verification"));
+    }
+    let clean_host = strip_ipv6_brackets(host);
+    let _ = build_client_config(root_cert, verify_hostname, verify_ca, b"http/1.1")?;
+    let _ = parse_server_name(clean_host, verify_hostname)?;
+    Ok(())
+}
+
+/// Upgrades an already-connected TCP stream to HTTP/1.1 TLS (reusing caller DNS resolution).
+pub fn upgrade_http_tls(
+    tcp: TcpStream,
+    host: &str,
+    timeout: Duration,
+    root_cert: Option<&Path>,
+    verify_hostname: bool,
+    verify_ca: bool,
+) -> Result<TlsStream> {
+    if verify_hostname && !verify_ca {
+        return Err(invalid("TLS hostname verification requires CA verification"));
+    }
+    let clean_host = strip_ipv6_brackets(host);
+    let config = build_client_config(root_cert, verify_hostname, verify_ca, b"http/1.1")?;
+    let server_name = parse_server_name(clean_host, verify_hostname)?;
+    let _ = tcp.set_nodelay(true);
+    perform_handshake(tcp, config, server_name, timeout)
+}
+
 /// Upgrades an already-connected TCP stream to TLS (e.g. after PostgreSQL `SSLRequest` returns `b'S'`).
 pub fn upgrade_tcp_tls(tcp: TcpStream, host: &str, opts: &TlsClientOptions) -> Result<TlsStream> {
     let (verify_ca, verify_hostname) = match opts.sslmode {

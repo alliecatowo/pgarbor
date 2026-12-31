@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pgarbor_common::{PgError, SqlState};
-use pgarbor_wire::tls_client::{connect_tls_tcp, TlsStream};
+use pgarbor_wire::tls_client::{upgrade_http_tls, validate_http_tls_config, TlsStream};
 
 use super::{is_retryable_io, resolve_with_deadline, HttpResponse, ParsedEndpoint};
 
@@ -119,41 +119,41 @@ pub(crate) fn send_http_once_deadline_for(
     max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let HttpRequest { method, target, headers, body } = *req;
-    let stream_kind = if ep.is_tls {
-        let addrs_res = resolve_with_deadline(&ep.host, ep.port, deadline);
-        if let Err(e) = addrs_res {
-            return Err(io_err(&format!("resolve {service} {}", ep.host), &e));
+    if ep.is_tls {
+        validate_http_tls_config(&ep.host, root_cert, true, true)
+            .map_err(|e| (e, false))?;
+    }
+    let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
+        .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
+    let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);
+    for addr in addrs {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((PgError::io(&format!("connect {service}"), &std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} deadline exceeded"))), !saw_non_retryable));
         }
+        match TcpStream::connect_timeout(&addr, deadline - now) {
+            Ok(s) => { stream = Some(s); break; }
+            Err(e) => {
+                if !is_retryable_io(&e) { saw_non_retryable = true; }
+                last_err = Some(e);
+            }
+        }
+    }
+    let tcp = stream.ok_or_else(|| {
+        let err = last_err.unwrap_or_else(|| std::io::Error::other("no addr"));
+        let retryable = !saw_non_retryable && is_retryable_io(&err);
+        (PgError::io(&format!("connect {service}"), &err), retryable)
+    })?;
+    let stream_kind = if ep.is_tls {
         let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
             .ok_or_else(|| {
                 let err = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} request deadline exceeded"));
                 (PgError::io(&format!("connect {service}"), &err), true)
             })?;
-        let tls = connect_tls_tcp(&ep.host, ep.port, rem, root_cert, true, true)
+        let tls = upgrade_http_tls(tcp, &ep.host, rem, root_cert, true, true)
             .map_err(|e| (e, false))?;
         DeadlineStreamKind::Tls(Box::new(tls))
     } else {
-        let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
-            .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
-        let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);
-        for addr in addrs {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err((PgError::io(&format!("connect {service}"), &std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} deadline exceeded"))), !saw_non_retryable));
-            }
-            match TcpStream::connect_timeout(&addr, deadline - now) {
-                Ok(s) => { stream = Some(s); break; }
-                Err(e) => {
-                    if !is_retryable_io(&e) { saw_non_retryable = true; }
-                    last_err = Some(e);
-                }
-            }
-        }
-        let tcp = stream.ok_or_else(|| {
-            let err = last_err.unwrap_or_else(|| std::io::Error::other("no addr"));
-            let retryable = !saw_non_retryable && is_retryable_io(&err);
-            (PgError::io(&format!("connect {service}"), &err), retryable)
-        })?;
         DeadlineStreamKind::Plain(tcp)
     };
     let mut stream = DeadlineStream { inner: stream_kind, deadline, service };

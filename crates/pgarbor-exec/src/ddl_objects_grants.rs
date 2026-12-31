@@ -201,7 +201,7 @@ pub fn pristine_database(oid: Oid) -> Result<WriteBatch> {
     for item in kv.scan(Bound::Unbounded, Bound::Unbounded)? {
         let (key, value) = item?;
         if !is_shared_key(&key) {
-            entries.insert(key.clone(), Some(value.clone()));
+            entries.insert(key, Some(value));
         }
     }
     Ok(WriteBatch::from_map(entries))

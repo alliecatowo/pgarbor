@@ -105,6 +105,10 @@ unit_bindings = "deny"
 non_ascii_idents = "deny"
 
 [workspace.lints.clippy]
+checked_conversions = "deny"
+implicit_clone = "deny"
+needless_raw_string_hashes = "deny"
+ptr_as_ptr = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
