@@ -115,7 +115,7 @@ impl RowHeader {
             for v in values {
                 let storage = STORAGES.iter().position(|s| *s == v.storage).unwrap_or(0) as u64;
                 put_varint(out, u64::from(v.attnum));
-                put_varint(out, u64::from(v.id) << 4 | u64::from(v.compressed) << 3 | storage << 1 | u64::from(v.lz4));
+                put_varint(out, (u64::from(v.id) << 4) | (u64::from(v.compressed) << 3) | (storage << 1) | u64::from(v.lz4));
             }
         }
     }
@@ -139,7 +139,7 @@ impl RowHeader {
             let attnum = u16::try_from(take_varint(&mut rest)?).map_err(|_| bad())?;
             let packed = take_varint(&mut rest)?;
             let id = u32::try_from(packed >> 4).map_err(|_| bad())?;
-            let storage = *STORAGES.get((packed >> 1 & 3) as usize).ok_or_else(bad)?;
+            let storage = *STORAGES.get(((packed >> 1) & 3) as usize).ok_or_else(bad)?;
             values.push(LongValue { attnum, id, storage, lz4: packed & 1 != 0, compressed: packed & 8 != 0 });
         }
         Ok(values)
