@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import "./capacity-check.mjs";
+import { checkArchive } from "./query-archive-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -98,6 +99,12 @@ try {
   page.once("dialog", (d) => d.accept());
   await click("Replace saved query");
   await expect(library.getByText(/Query saved/)).toBeVisible();
+  await expect(
+    library.getByRole("button", { name: "Refresh list" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(library).toBeHidden();
+  await checkArchive(page, click, editor);
   await click("Ticket changes");
   await expect(library.locator("pre").first()).toHaveText("SELECT 42");
   page.once("dialog", (d) => d.accept());
@@ -301,6 +308,33 @@ try {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
+  if (baseURL === "http://localhost:8149") {
+    const { owner, project } = await (
+      await ctx.request.get("/api/free/me")
+    ).json();
+    const headers = {
+      origin: baseURL,
+      "x-workspace-owner": owner,
+      "x-revision": String(project.revision),
+    };
+    const path = "/api/free/saved-queries";
+    // JSON escapes each control character to six bytes, just under 1 MiB total.
+    const queries = Array.from({ length: 20 }, (_, i) => ({
+      title: "bulk " + i,
+      statement: "\u0001".repeat(8192),
+    }));
+    const data = { action: "restore", queries };
+    expect(Buffer.byteLength(JSON.stringify(data))).toBeGreaterThan(980000);
+    expect((await ctx.request.post(path, { headers, data })).status()).toBe(
+      204,
+    );
+    const loaded = await (await ctx.request.get(path, { headers })).json();
+    expect(loaded.queries).toHaveLength(20);
+    expect(
+      loaded.queries.every((q) => q.statement === queries[0].statement),
+    ).toBe(true);
+    console.log("Full library round trip through the Next gateway passed");
+  }
   console.log(
     "Mobile signup, project creation, hosted starter data, usage overview and report passed",
   );

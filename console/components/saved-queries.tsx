@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Bookmark, Download, Plus, Trash2 } from "lucide-react";
+import { QueryArchive, type Entry } from "./query-archive";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import {
@@ -70,34 +71,53 @@ export function SavedQueries({
   const [selected, select] = useState<Query>();
   const [error, fail] = useState("");
   const [message, report] = useState("");
+  const [archive, showArchive] = useState(false);
   const [filter, search] = useState("");
   function choose(item?: Query) {
     select(item);
     name(item?.title ?? "");
     report("");
   }
-  async function refresh(action?: "create" | "update" | "delete") {
-    if (busy) return;
+  const headers = {
+    "content-type": "application/json",
+    "x-workspace-owner": owner,
+    "x-revision": String(revision),
+  };
+  const url = "/api/free/saved-queries";
+  async function read(): Promise<Query[]> {
+    const res = await fetch(url, { headers, cache: "no-store" });
+    if (!res.ok)
+      throw Error(
+        res.status === 409
+          ? "Project changed. Download your draft and reopen Cloud SQL."
+          : "Could not load saved queries. Retry or sign in again.",
+      );
+    return (await res.json()).queries;
+  }
+  async function refresh(
+    action?: "create" | "update" | "delete" | "restore",
+    entries?: Entry[],
+  ) {
+    if (busy) return false;
     lock(true);
     fail("");
     report("");
-    const headers = {
-      "content-type": "application/json",
-      "x-workspace-owner": owner,
-      "x-revision": String(revision),
-    };
-    const url = "/api/free/saved-queries";
+    let committed = false;
     try {
       if (action) {
         const result = await fetch(url, {
           method: "POST",
           headers,
-          body: JSON.stringify({
-            action,
-            id: selected?.id,
-            version: selected?.version,
-            ...(action === "delete" ? {} : { title, statement: text }),
-          }),
+          body: JSON.stringify(
+            action === "restore"
+              ? { action, queries: entries }
+              : {
+                  action,
+                  id: selected?.id,
+                  version: selected?.version,
+                  ...(action === "delete" ? {} : { title, statement: text }),
+                },
+          ),
         });
         if (!result.ok)
           throw Error(
@@ -107,20 +127,16 @@ export function SavedQueries({
                 ? "Check the title and SQL length."
                 : "Could not confirm the change. Refresh before retrying.",
           );
+        committed = true;
         report(
-          action === "delete"
-            ? "Deleted saved query."
-            : "Query saved. The database is unchanged.",
+          action === "restore"
+            ? "Added saved queries. No SQL was run."
+            : action === "delete"
+              ? "Deleted saved query."
+              : "Query saved. The database is unchanged.",
         );
       }
-      const res = await fetch(url, { headers, cache: "no-store" });
-      if (!res.ok)
-        throw Error(
-          res.status === 409
-            ? "Project changed. Download your draft and reopen Cloud SQL."
-            : "Could not load saved queries. Retry or sign in again.",
-        );
-      set((await res.json()).queries);
+      set(await read());
       search("");
       select(undefined);
       name("");
@@ -133,6 +149,7 @@ export function SavedQueries({
     } finally {
       lock(false);
     }
+    return committed;
   }
   const valid = title.trim() && text.trim() && text.length <= 8192;
   const visible = queries?.filter((q) =>
@@ -146,6 +163,7 @@ export function SavedQueries({
         disabled={disabled}
         onClick={() => {
           choose();
+          showArchive(false);
           set(undefined);
           toggle(true);
           void refresh();
@@ -206,6 +224,29 @@ export function SavedQueries({
             )}
           </div>
           {queries && (
+            <div className="grid min-w-0 gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                aria-expanded={archive}
+                disabled={busy}
+                onClick={() => showArchive(!archive)}
+              >
+                {archive
+                  ? "Close library backup"
+                  : "Back up or restore queries"}
+              </Button>
+              {archive && (
+                <QueryArchive
+                  queries={queries}
+                  busy={busy}
+                  read={read}
+                  restore={(entries) => refresh("restore", entries)}
+                />
+              )}
+            </div>
+          )}
+          {queries && !archive && (
             <div className="min-w-0 grid grid-cols-1 gap-4 sm:grid-cols-[11rem_minmax(0,1fr)]">
               <div className="grid gap-2 content-start">
                 <Input

@@ -47,6 +47,43 @@ const list = async (user, head) => {
 const [first] = await list(a);
 assert.equal(first.statement, create.statement);
 assert.deepEqual(await list(b), []);
+const restore = (queries) => ({ action: "restore", queries });
+const sample = [
+  { title: "  Daily ", statement: "DROP TABLE ignored;" },
+  { title: "New", statement: "-- 🌳\nSELECT 1;" },
+];
+for (const bad of [
+  null,
+  [],
+  [false],
+  [...sample, { title: "nEW ", statement: "a" }],
+  [...sample, { title: "bad", statement: "\0" }],
+  Array(21).fill(create),
+]) {
+  assert.equal((await a.send(restore(bad))).status, 400);
+}
+assert.equal((await a.send(restore(sample), 4)).status, 409);
+assert.equal((await b.send(restore(sample), 5, a.owner)).status, 409);
+assert.equal(
+  (
+    await a.send(
+      restore([...sample, { title: "sALES", statement: "SELECT 1;" }]),
+    )
+  ).status,
+  409,
+);
+assert.deepEqual(await list(a), [first]);
+const outcomes = await Promise.all([
+  b.send(restore(sample)),
+  b.send(restore(sample)),
+]);
+assert.deepEqual(outcomes.map((r) => r.status).sort(), [204, 409]);
+const imported = await list(b);
+assert.deepEqual(
+  imported.map(({ title, statement }) => ({ title, statement })),
+  sample.map((q) => ({ ...q, title: q.title.trim() })),
+);
+assert(imported.every((q) => q.version === 1));
 const update = { ...first, action: "update", statement: "SELECT 2" };
 const remove = { action: "delete", id: first.id, version: first.version };
 assert.equal((await b.send(update)).status, 409);
@@ -64,6 +101,16 @@ assert.equal((await a.send(null)).status, 409);
 assert.equal((await a.send({ ...remove, version: 2 })).status, 409);
 assert.equal((await a.send({ ...remove, version: 2 }, 6)).status, 204);
 assert.equal((await list(a, 6)).length, 19);
+assert.equal((await a.send(restore(sample), 6)).status, 409);
+assert.equal((await list(a, 6)).length, 19);
+db.prepare("DELETE FROM saved_query WHERE owner=?").run(b.owner);
+const full = Array.from({ length: 20 }, (_, i) => ({
+  title: "batch " + i,
+  statement: "🗂".repeat(4096),
+}));
+assert.equal((await b.send(restore(full))).status, 204);
+assert.equal((await list(b)).length, 20);
+db.prepare("DELETE FROM workspace WHERE owner=?").run(b.owner);
 db.prepare("DELETE FROM workspace WHERE owner=?").run(a.owner);
 assert.equal(db.prepare("SELECT count(*) n FROM saved_query").get().n, 0);
 console.log(

@@ -100,10 +100,13 @@ export default function Deletion() {
               table before relying on the copy.
             </p>
             <p>
-              The file includes the branches in that revision. Copy any saved
-              SQL you need separately. Check private previews and older versions
-              for changes you still want. A project backup excludes those
-              separate copies.
+              The file includes the branches in that revision. Use{" "}
+              <Link href="/docs/platform/#back-up-and-restore-saved-queries">
+                Back up or restore queries
+              </Link>{" "}
+              in Cloud SQL to keep an encrypted copy of your saved SQL. Check
+              private previews and older versions for changes you still want. A
+              project backup excludes those separate copies.
             </p>
             <Link href="/docs/platform/#restore-from-a-downloaded-backup">
               Follow the backup guide →

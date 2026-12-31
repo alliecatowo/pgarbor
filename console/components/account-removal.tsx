@@ -180,6 +180,19 @@ export function AccountRemoval({
                   </div>
                 ))}
               </dl>
+              {review.queries > 0 && (
+                <p>
+                  Database backups exclude saved SQL.{" "}
+                  <a
+                    className="underline"
+                    href="/docs/platform/#back-up-and-restore-saved-queries"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Back up saved queries separately ↗
+                  </a>
+                </p>
+              )}
               {review.project && (
                 <p>
                   This includes all branches, snapshots, activity and project
