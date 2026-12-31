@@ -302,14 +302,12 @@ pub fn coalesce_page_ranges(page_size: u32, ids: &[PageId]) -> Vec<(u64, u64)> {
         if id.0 == run_end {
             continue;
         }
-        if id.0 == run_end.saturating_add(1) {
-            run_end = id.0;
-        } else {
+        if id.0 != run_end.saturating_add(1) {
             let count = run_end - run_start + 1;
             out.push((page_offset(page_size, PageId(run_start)), count.saturating_mul(ps)));
             run_start = id.0;
-            run_end = id.0;
         }
+        run_end = id.0;
     }
     let count = run_end - run_start + 1;
     out.push((page_offset(page_size, PageId(run_start)), count.saturating_mul(ps)));

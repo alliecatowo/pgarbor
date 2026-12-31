@@ -251,12 +251,10 @@ pub fn resolve_db_path(vfs: &dyn Vfs, handle_path: &Path, explicit_db: Option<&P
         candidates.push(explicit.to_path_buf());
     }
     let hint = Path::new(&handle.db_path_hint);
-    if hint.is_absolute() {
-        push_unique(&mut candidates, lexical_normalize(hint));
-    } else {
+    if !hint.is_absolute() {
         push_unique(&mut candidates, lexical_normalize(&parent_dir(handle_path).join(hint)));
-        push_unique(&mut candidates, lexical_normalize(hint));
     }
+    push_unique(&mut candidates, lexical_normalize(hint));
     for candidate in &candidates {
         let exists = vfs.exists(candidate).map_err(|e| storage_error::read_failed(candidate, &e))?;
         if exists {
