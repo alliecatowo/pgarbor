@@ -7,7 +7,10 @@ export const metadata = {
   title: "Service status",
   description:
     "Recent console, gateway and SQL engine checks for PGArbor Cloud, including failures and gaps in monitoring.",
-  alternates: { canonical: "/status/" },
+  alternates: {
+    canonical: "/status/",
+    types: { "application/atom+xml": "/status.atom" },
+  },
 };
 export default function StatusPage() {
   return (
@@ -19,22 +22,23 @@ export default function StatusPage() {
         </h1>
         <p className="lede">
           Every ten minutes, PGArbor checks three parts of the hosted service.
-          All times are UTC.
+          All times are UTC. <a href="#check-history">See check history ↓</a>
         </p>
         <Status />
         <section className="chapter-copy">
           <h2>Checks from outside PGArbor</h2>
           <div>
             <p>
-              GitHub Actions checks the public console, sign-in options and
-              status page hourly. It also compares the report timestamp with the
-              runner’s clock to catch stale results.
+              GitHub Actions is scheduled to check the public console, sign-in
+              options and status page hourly. It also compares the report
+              timestamp with the runner’s clock to catch stale results.
             </p>
             <p>
-              Once a day, a separate browser drill creates a disposable account,
-              saves a change on one branch and downloads an encrypted backup. It
-              removes the test project, restores it and compares the full file
-              and SQL results on both branches before deleting the account.
+              A separate browser drill is scheduled daily. It creates a
+              disposable account, saves a change on one branch and downloads an
+              encrypted backup. It removes the test project, restores it and
+              compares the full file and SQL results on both branches before
+              deleting the account.
             </p>
             <p>
               These checks run separately from the charts above. Schedules can
@@ -56,9 +60,10 @@ export default function StatusPage() {
             </p>
             <p>
               These checks cover the page, gateway and a fresh SQL engine. They
-              skip account login, project saves and recovery. The report shares
-              infrastructure with the service and may be unavailable during an
-              outage.
+              skip account login, project saves and recovery. The Atom feed uses
+              the same samples and can miss events if your reader stops polling
+              for more than seven days. The report shares infrastructure with
+              the service and may be unavailable during an outage.
             </p>
             <p>
               If a save times out,{" "}

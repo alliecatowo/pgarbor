@@ -2,7 +2,13 @@
 import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
 import { sampleServices, serviceStatus } from "../free/status.mjs";
-import { validate, summarize } from "../lib/service-status.ts";
+import {
+  validate,
+  summarize,
+  checkEvents,
+  samplesCsv,
+  statusFeed,
+} from "../lib/service-status.ts";
 import worker from "../free/worker.mjs";
 const gateway = {
   ...env,
@@ -112,4 +118,50 @@ assert.equal(
 );
 console.log(
   "External checks reject frozen clocks, stale or failed checks and unavailable endpoints",
+);
+
+const at = 1800000000;
+const sample = (checked, console = 1, gateway = 1) => ({
+  checked,
+  console,
+  gateway,
+  compute: 1,
+});
+const history = validate({
+  now: at,
+  samples: [sample(at, 1, 0), sample(at - 600, 0), sample(at - 2400, 0, 0)],
+});
+assert.deepEqual(
+  checkEvents(history).map((e) => [e.at, e.kind, e.affected]),
+  [
+    [at, "failed", ["gateway"]],
+    [at, "passed", ["console"]],
+    [at - 600, "failed", ["console"]],
+    [at - 600, "resumed", []],
+    [at - 1499, "gap", []],
+    [at - 2400, "failed", ["console", "gateway"]],
+  ],
+);
+assert.deepEqual(checkEvents({ now: at + 900, samples: [sample(at)] }), []);
+assert.equal(
+  checkEvents({ now: at + 901, samples: [sample(at)] })[0].kind,
+  "gap",
+);
+assert.deepEqual(
+  checkEvents({ now: at, samples: [sample(at, 0), sample(at - 600, 0)] }).map(
+    (e) => e.kind,
+  ),
+  ["failed", "failed"],
+);
+assert.equal(
+  samplesCsv(history).split("\r\n")[1],
+  new Date(at * 1000).toISOString() + ",1,0,1",
+);
+const atom = statusFeed(history);
+assert.equal(new Set(atom.match(/<id>.*?<\/id>/g)).size, 7);
+assert.equal(statusFeed({ ...history, now: at + 1 }), atom);
+assert.throws(() => statusFeed({ now: at, samples: [] }));
+assert.throws(() => validate({ now: Number.MAX_SAFE_INTEGER, samples: [] }));
+console.log(
+  "Check transitions, gaps, stable feed entries and sample export passed",
 );
