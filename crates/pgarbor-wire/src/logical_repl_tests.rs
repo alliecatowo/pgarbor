@@ -5,7 +5,9 @@ use std::time::Duration;
 use super::*;
 use crate::client::WireClient;
 use crate::pgoutput::{PgOutputDecoder, PgOutputMessage, PgOutputTupleValue};
-use crate::repl_proto::{parse_lsn, CopyBothMessage};
+use crate::repl_proto::{
+    decode_copy_both_message, encode_copy_both_message, parse_lsn, CopyBothMessage,
+};
 use crate::server::Server;
 use crate::ServerConfig;
 
