@@ -83,6 +83,30 @@ try {
     if (ready?.email) break;
     await delay(200);
   }
+  const feed = () =>
+    fetch(env.ORIGIN + "/status.atom", {
+      headers: { cookie: "example=private" },
+    });
+  const unavailable = await feed();
+  expect(unavailable.status).toBe(503);
+  const checked = Math.floor(Date.now() / 1000);
+  db.prepare("INSERT INTO service_report(id,samples) VALUES (1,?)").run(
+    JSON.stringify([
+      { checked, console: 1, gateway: 1, compute: 1 },
+      { checked: checked - 600, console: 1, gateway: 0, compute: 1 },
+    ]),
+  );
+  const result = await feed();
+  expect(result.status).toBe(200);
+  expect(result.headers.get("content-type")).toContain("application/atom+xml");
+  const xml = await result.text();
+  expect(xml).toContain("Passed after failure · Cloud gateway");
+  expect(xml).toContain("Check failed · Cloud gateway");
+  expect(xml.includes(env.GATEWAY)).toBe(false);
+  db.exec("DELETE FROM service_report");
+  console.log(
+    "Atom feed unavailable, failure and passing sample checks passed",
+  );
   // Exercise real Next routing and gateway isolation in the CI browser.
   for (const [script, ...args] of [
     ["cloud-sql-check.mjs"],
