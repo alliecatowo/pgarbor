@@ -88,7 +88,7 @@ fn parse_lsn(text: &str) -> Result<u64> {
             let hex = !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
             hex.then(|| u64::from_str_radix(s, 16).ok()).flatten()
         };
-        Some(part(high)? << 32 | part(low)?)
+        Some((part(high)? << 32) | part(low)?)
     });
     parsed.ok_or_else(|| {
         PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type pg_lsn: \"{text}\""))

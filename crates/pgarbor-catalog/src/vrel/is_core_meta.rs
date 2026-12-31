@@ -1,5 +1,6 @@
-//! Metadata, role, and composite-type `information_schema` producers extracted from `is_core`.
+//! Metadata, role, composite-type, trigger, and sequence `information_schema` producers extracted from `is_core`.
 use super::*;
+use crate::printer::TextOwner;
 
 impl<'a> Session<'a> {
     /// `information_schema_catalog_name`: one row.
@@ -192,6 +193,129 @@ impl<'a> Session<'a> {
                     .set("is_derived_reference_attribute", yes_no(false));
                 rows.push(b.finish()?);
             }
+        }
+        Ok(rows)
+    }
+
+    /// Whether the user may see what happens on writes to `rel`: its owner's role, or any of `table` on
+    /// the table, or INSERT, UPDATE or REFERENCES on a column `column` accepts.
+    fn writes_visible(&self, rel: &Relation, table: u32, column: &dyn Fn(i16) -> bool) -> Result<bool> {
+        if self.has_role_usage(rel.owner)? || self.any_privilege(rel.owner, &relation_acl(rel)?, table)? {
+            return Ok(true);
+        }
+        for col in rel.columns.iter().filter(|c| !c.dropped && column(c.attnum)) {
+            let acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
+            if self.any_privilege(rel.owner, &acl, COLUMN_WRITE)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `triggers`: one row per INSERT, DELETE or UPDATE event of each trigger (TRUNCATE is not in the
+    /// standard), in the order the view's window function leaves them.
+    pub(super) fn triggers(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+        let mut found = Vec::new();
+        for t in self.snap.data().triggers.values() {
+            let Some(rel) = self.snap.relation(t.relation) else { continue };
+            if !self.writes_visible(rel, TABLE_ANY & !acl_mode::SELECT, &|_| true)? {
+                continue;
+            }
+            for e in t.events.iter().filter(|e| **e != TriggerEvent::Truncate) {
+                let group = (self.ns_name(rel.namespace)?, rel.name.as_str(), e.type_bit(), t.row, t.type_bits() & 66);
+                found.push((group, t.name.as_str(), t, rel, *e));
+            }
+        }
+        found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut rows = Vec::with_capacity(found.len());
+        let mut order = 0;
+        let mut previous = None;
+        for (group, name, t, rel, event) in found {
+            order = if previous == Some(group) { order + 1 } else { 1 };
+            previous = Some(group);
+            let statement = deparse::trigger_action_statement(self.env, t)?;
+            let condition = match &t.when {
+                Some(w) if self.has_role_usage(rel.owner)? => Some(self.env.list_stored(TextOwner::Trigger(rel.oid), w)),
+                _ => None,
+            };
+            let mut b = RowBuilder::new(s);
+            b.set("trigger_catalog", d::text(&self.db_name))
+                .set("trigger_schema", d::text(group.0))
+                .set("trigger_name", d::text(name))
+                .set("event_manipulation", d::text(event.sql()))
+                .set("event_object_catalog", d::text(&self.db_name))
+                .set("event_object_schema", d::text(group.0))
+                .set("event_object_table", d::text(&rel.name))
+                .set("action_order", d::int4(order))
+                .set("action_condition", d::opt_text(condition.as_deref()))
+                .set("action_statement", d::text(&statement))
+                .set("action_orientation", d::text(if t.row { "ROW" } else { "STATEMENT" }))
+                .set("action_timing", d::text(t.timing.sql()))
+                .set("action_reference_old_table", d::opt_text(t.old_table.as_deref()))
+                .set("action_reference_new_table", d::opt_text(t.new_table.as_deref()));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+
+    /// `triggered_update_columns`: the `UPDATE OF` columns.
+    pub(super) fn triggered_update_columns(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        for t in self.snap.data().triggers.values() {
+            let Some(rel) = self.snap.relation(t.relation) else { continue };
+            for attnum in &t.columns {
+                let Some(col) = rel.column(*attnum) else { continue };
+                if !self.writes_visible(rel, COLUMN_WRITE, &|a| a == *attnum)? {
+                    continue;
+                }
+                let schema = self.ns_name(rel.namespace)?;
+                let mut b = RowBuilder::new(s);
+                b.set("trigger_catalog", d::text(&self.db_name))
+                    .set("trigger_schema", d::text(schema))
+                    .set("trigger_name", d::text(&t.name))
+                    .set("event_object_catalog", d::text(&self.db_name))
+                    .set("event_object_schema", d::text(schema))
+                    .set("event_object_table", d::text(&rel.name))
+                    .set("event_object_column", d::text(&col.name));
+                rows.push(b.finish()?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `sequences`: user sequences that are not identity sequences (identity sequences hang off an
+    /// internal dependency and are excluded by PG's NOT EXISTS clause).
+    pub(super) fn sequences(&self, s: &'static SystemRel) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        for seq in self.snap.data().sequences.values() {
+            if seq.identity {
+                continue;
+            }
+            let acl = acl::effective_acl(AclObject::Sequence, seq.owner, seq.acl.as_ref())?;
+            let visible = self.has_role_usage(seq.owner)? || self.any_privilege(seq.owner, &acl, SEQUENCE_ANY)?;
+            if !visible {
+                continue;
+            }
+            // format_type(seqtypid) and _pg_numeric_precision: sequences are int2, int4 or int8.
+            let (data_type, precision) = match seq.type_oid {
+                oids::INT2 => ("smallint", 16),
+                oids::INT4 => ("integer", 32),
+                _ => ("bigint", 64),
+            };
+            let mut b = RowBuilder::new(s);
+            b.set("sequence_catalog", d::text(&self.db_name))
+                .set("sequence_schema", d::text(self.ns_name(seq.namespace)?))
+                .set("sequence_name", d::text(&seq.name))
+                .set("data_type", d::text(data_type))
+                .set("numeric_precision", d::int4(precision))
+                .set("numeric_precision_radix", d::int4(2))
+                .set("numeric_scale", d::int4(0))
+                .set("start_value", d::text(&seq.start.to_string()))
+                .set("minimum_value", d::text(&seq.min.to_string()))
+                .set("maximum_value", d::text(&seq.max.to_string()))
+                .set("increment", d::text(&seq.increment.to_string()))
+                .set("cycle_option", yes_no(seq.cycle));
+            rows.push(b.finish()?);
         }
         Ok(rows)
     }

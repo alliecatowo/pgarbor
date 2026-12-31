@@ -375,7 +375,7 @@ mod datum_row {
             .as_bytes()
             .chunks(2)
             .map(|p| match p {
-                [hi, lo] => Some(digit(*hi)? << 4 | digit(*lo)?),
+                [hi, lo] => Some((digit(*hi)? << 4) | digit(*lo)?),
                 _ => None,
             })
             .collect();

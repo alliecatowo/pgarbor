@@ -274,7 +274,7 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
 /// The part of the `pg_shdepend` row by which the object, or its column `subid`, depends on `role`.
 fn shared_part(owns: bool, subid: i32, role: Oid) -> u64 {
     let subid = u64::from(subid.unsigned_abs() & 0xffff);
-    SHARED | u64::from(owns) << 62 | subid << 32 | u64::from(role)
+    SHARED | (u64::from(owns) << 62) | (subid << 32) | u64::from(role)
 }
 
 /// The `pg_shdepend` rows an object makes (see [`crate::depend::role_dependencies`]). Pinned roles have
