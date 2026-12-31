@@ -24,9 +24,9 @@ use crate::meta::{
 use crate::protocol::{read_arr, read_bytes, read_u32_le, read_u64_le};
 use crate::reclaim::StandbyReclaimer;
 use crate::{
-    parse_primary_url, HistoryEntry, PromoteReport, ReclaimReport, StandbyConfig, StandbyStatus,
-    WriterHistoryEntry, MAX_REPL_FRAME_LEN, META_PAGE_GENERATION, META_PROMOTED_FROM,
-    META_STANDBY_MODE, META_WRITER_EPOCH, META_WRITER_HISTORY, META_WRITER_ID,
+    parse_primary_conninfo_addr, parse_primary_url, HistoryEntry, PromoteReport, ReclaimReport,
+    StandbyConfig, StandbyStatus, WriterHistoryEntry, MAX_REPL_FRAME_LEN, META_PAGE_GENERATION,
+    META_PROMOTED_FROM, META_STANDBY_MODE, META_WRITER_EPOCH, META_WRITER_HISTORY, META_WRITER_ID,
 };
 
 const STANDBY_LOCK_SUFFIX: &str = ".standby.lock";
@@ -344,6 +344,7 @@ struct StandbyShared {
     fatal_error: Mutex<Option<PgError>>,
     reclaimer: Mutex<StandbyReclaimer>,
     read_server: Mutex<Option<StandbyReadServer>>,
+    max_standby_streaming_delay: Option<Duration>,
     stop: AtomicBool,
     ready_cv: Condvar,
     ready: Mutex<bool>,
@@ -361,7 +362,12 @@ pub struct StandbyNode {
 
 impl StandbyNode {
     pub fn start(cfg: StandbyConfig) -> Result<Self> {
-        let primary_addr = parse_primary_url(&cfg.primary_url)?;
+        let primary_src = if cfg.primary_url.trim().is_empty() {
+            parse_primary_conninfo_addr(&cfg.primary_conninfo).unwrap_or_default()
+        } else {
+            cfg.primary_url.clone()
+        };
+        let primary_addr = parse_primary_url(&primary_src)?;
         let lock_file = acquire_standby_lock(&cfg.data_path)?;
         let existing_sc = read_sidecar(&cfg.data_path)?;
         let standby_id = cfg
@@ -397,6 +403,7 @@ impl StandbyNode {
             fatal_error: Mutex::new(None),
             reclaimer: Mutex::new(StandbyReclaimer::new()),
             read_server: Mutex::new(None),
+            max_standby_streaming_delay: cfg.max_standby_streaming_delay,
             stop: AtomicBool::new(false),
             ready_cv: Condvar::new(),
             ready: Mutex::new(false),
@@ -611,6 +618,11 @@ impl StandbyNode {
         self.shared.stop.load(Ordering::Acquire)
     }
 
+    /// Configured `max_standby_streaming_delay` (`None` means unlimited/`-1`).
+    pub fn max_standby_streaming_delay(&self) -> Option<Duration> {
+        self.shared.max_standby_streaming_delay
+    }
+
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(h) = self.follower_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -659,7 +671,9 @@ fn follower_loop(shared: Arc<StandbyShared>, cfg: StandbyConfig, primary_addr: S
                     return;
                 }
                 shared.status.lock().unwrap_or_else(|e| e.into_inner()).connected = false;
-                std::thread::sleep(cfg.reconnect_interval);
+                if !sleep_interruptible(&shared.stop, cfg.wal_retrieve_retry_interval) {
+                    break;
+                }
             }
         }
     }
@@ -668,7 +682,7 @@ fn follower_loop(shared: Arc<StandbyShared>, cfg: StandbyConfig, primary_addr: S
 #[path = "standby_follower.rs"]
 mod follower;
 
-use follower::run_follower_session;
+use follower::{run_follower_session, sleep_interruptible};
 
 // ---- Promote standby cleanly to writable primary ----
 

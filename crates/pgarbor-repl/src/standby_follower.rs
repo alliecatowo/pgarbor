@@ -2,9 +2,9 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgarbor::{Database, OpenOptions, VerifyLevel};
 use pgarbor_common::{PageId, PgError, Result, SqlState};
@@ -31,6 +31,23 @@ const REPL_TEMP_SUFFIX: &str = ".repl-tmp";
 const MAX_PENDING_BATCH_PAGES: usize = 65_536;
 const MAX_PENDING_BATCH_BYTES: usize = 256 * 1024 * 1024;
 const FOLLOWER_POLL_MAX: Duration = Duration::from_millis(200);
+const SLEEP_SLICE_MAX: Duration = Duration::from_millis(50);
+
+/// Sleep for `duration` in `<= 50ms` slices, returning `false` early if `stop` is set.
+pub(super) fn sleep_interruptible(stop: &AtomicBool, duration: Duration) -> bool {
+    if duration.is_zero() {
+        return !stop.load(Ordering::Acquire);
+    }
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return true };
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(SLEEP_SLICE_MAX));
+    }
+    false
+}
 
 fn follower_poll_timeout(cfg: &StandbyConfig) -> Duration {
     let mut t = FOLLOWER_POLL_MAX;
@@ -354,6 +371,11 @@ pub(super) fn run_follower_session(
             ReplFrame::CommitBatch(batch) => {
                 validate_commit_batch(&batch, &welcome, pending_pages.len(), &state)?;
                 pending_bytes = 0;
+                if !sleep_interruptible(&shared.stop, cfg.recovery_min_apply_delay) {
+                    let _ = send_repl_frame(&mut stream, &ReplFrame::Bye);
+                    let _ = stream.flush();
+                    return Ok(());
+                }
 
                 // Apply atomically (serialized with reclaim so slots never race a punch pass).
                 let _reclaim_guard = shared.reclaimer.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,7 +493,10 @@ mod tests {
     use std::sync::{Condvar, Mutex};
 
     use crate::reclaim::StandbyReclaimer;
-    use crate::{parse_guc_duration_ms, StandbyStatus};
+    use crate::{
+        parse_guc_duration_ms, parse_primary_conninfo_addr, StandbyStatus,
+        DEFAULT_WAL_RETRIEVE_RETRY_INTERVAL_MS,
+    };
 
     #[test]
     fn parse_guc_duration_ms_handles_units_zero_and_fallback() {
@@ -600,6 +625,7 @@ mod tests {
             fatal_error: Mutex::new(None),
             reclaimer: Mutex::new(StandbyReclaimer::new()),
             read_server: Mutex::new(None),
+            max_standby_streaming_delay: None,
             stop: AtomicBool::new(false),
             ready_cv: Condvar::new(),
             ready: Mutex::new(false),
@@ -618,5 +644,104 @@ mod tests {
         let ack = primary.join().expect("join primary");
         assert_eq!(ack.standby_id, standby_id);
         assert_eq!(ack.writer_epoch, 3);
+    }
+
+    #[test]
+    fn parse_primary_conninfo_addr_supports_libpq_and_urls() {
+        assert_eq!(parse_primary_conninfo_addr(""), None);
+        assert_eq!(parse_primary_conninfo_addr("   "), None);
+        assert_eq!(parse_primary_conninfo_addr("host=127.0.0.1"), Some("127.0.0.1:5432".into()));
+        assert_eq!(
+            parse_primary_conninfo_addr("host='127.0.0.1' port=5439 user='a\\'b'"),
+            Some("127.0.0.1:5439".into())
+        );
+        assert_eq!(parse_primary_conninfo_addr("host=::1 port=5433"), Some("[::1]:5433".into()));
+        assert_eq!(
+            parse_primary_conninfo_addr("host=bad\\"),
+            None
+        );
+        assert_eq!(parse_primary_conninfo_addr("host='unterminated"), None);
+        assert_eq!(parse_primary_conninfo_addr("port=5432"), None);
+        assert_eq!(parse_primary_conninfo_addr("host=127.0.0.1 port=0"), None);
+        assert_eq!(
+            parse_primary_conninfo_addr("postgres://u:p@127.0.0.1:5440/postgres"),
+            Some("127.0.0.1:5440".into())
+        );
+        assert_eq!(
+            parse_primary_conninfo_addr("pgarbor://127.0.0.1:5441"),
+            Some("127.0.0.1:5441".into())
+        );
+    }
+
+    #[test]
+    fn standby_config_from_and_apply_guc_lookup() {
+        let cfg = StandbyConfig::from_guc_lookup("s.pga", |k| match k {
+            "recovery_min_apply_delay" => Some("150ms".into()),
+            "max_standby_streaming_delay" => Some("-1".into()),
+            "primary_conninfo" => Some("host=127.0.0.1 port=5455".into()),
+            "primary_slot_name" => Some("slot_a".into()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.wal_retrieve_retry_interval,
+            Duration::from_millis(DEFAULT_WAL_RETRIEVE_RETRY_INTERVAL_MS)
+        );
+        assert_eq!(cfg.recovery_min_apply_delay, Duration::from_millis(150));
+        assert_eq!(cfg.max_standby_streaming_delay, None);
+        assert_eq!(cfg.primary_url, "127.0.0.1:5455");
+        assert_eq!(cfg.primary_slot_name, "slot_a");
+
+        let mut existing = StandbyConfig::new("pgarbor-repl://10.0.0.1:5439", "s.pga");
+        existing.apply_guc_lookup(|k| match k {
+            "wal_retrieve_retry_interval" => Some("75ms".into()),
+            "max_standby_streaming_delay" => Some("12s".into()),
+            "primary_conninfo" => Some("host=127.0.0.1 port=5455".into()),
+            _ => None,
+        });
+        assert_eq!(existing.wal_retrieve_retry_interval, Duration::from_millis(75));
+        assert_eq!(existing.max_standby_streaming_delay, Some(Duration::from_secs(12)));
+        assert_eq!(existing.primary_url, "pgarbor-repl://10.0.0.1:5439");
+    }
+
+    #[test]
+    fn sleep_interruptible_waits_and_stops_early() {
+        let stop = AtomicBool::new(false);
+        assert!(sleep_interruptible(&stop, Duration::ZERO));
+        let start = Instant::now();
+        assert!(sleep_interruptible(&stop, Duration::from_millis(70)));
+        assert!(start.elapsed() >= Duration::from_millis(55));
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&stop_flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        assert!(!sleep_interruptible(&stop_flag, Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        handle.join().expect("trigger");
+    }
+
+    #[test]
+    fn standby_stops_promptly_during_wal_retrieve_retry_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let data_path = PathBuf::from(format!(
+            ".pgarbor-nonexistent-retry-test-{}.pga",
+            std::process::id()
+        ));
+        let mut cfg = StandbyConfig::new("", &data_path);
+        cfg.primary_conninfo = format!("host={} port={}", addr.ip(), addr.port());
+        cfg.wal_retrieve_retry_interval = Duration::from_secs(10);
+        cfg.max_standby_streaming_delay = Some(Duration::from_secs(5));
+        let node = StandbyNode::start(cfg).expect("start standby");
+        assert_eq!(node.max_standby_streaming_delay(), Some(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        node.shutdown();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_file(pgarbor_storage::io::sibling_path(&data_path, ".standby.lock"));
     }
 }

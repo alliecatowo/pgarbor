@@ -35,6 +35,14 @@ pub const DEFAULT_RECLAIM_GRACE_SECS: u64 = 600;
 pub const DEFAULT_WAL_RECEIVER_TIMEOUT_MS: u64 = 60_000;
 /// Default `wal_receiver_status_interval` (PostgreSQL 18.7 default: 10 s = 10000 ms; 0 disables).
 pub const DEFAULT_WAL_RECEIVER_STATUS_INTERVAL_MS: u64 = 10_000;
+/// Default `recovery_min_apply_delay` (PostgreSQL 18.7 default: 0 ms).
+pub const DEFAULT_RECOVERY_MIN_APPLY_DELAY_MS: u64 = 0;
+/// Default `wal_retrieve_retry_interval` (PostgreSQL 18.7 default: 5000 ms).
+pub const DEFAULT_WAL_RETRIEVE_RETRY_INTERVAL_MS: u64 = 5_000;
+/// Default `max_standby_streaming_delay` (PostgreSQL 18.7 default: 30000 ms; -1 disables).
+pub const DEFAULT_MAX_STANDBY_STREAMING_DELAY_MS: u64 = 30_000;
+/// Fast default retry interval used by `StandbyConfig::new` so existing tests reconnect quickly.
+pub const DEFAULT_STANDBY_RECONNECT_INTERVAL_MS: u64 = 200;
 
 /// Directory metadata keys (forward-compatible `M*` namespace).
 pub const META_WRITER_ID: &[u8] = b"Mwriter_id";
@@ -145,6 +153,16 @@ pub struct StandbyConfig {
     pub wal_receiver_timeout: std::time::Duration,
     /// Interval between periodic status `Ack` reports while idle (`Duration::ZERO` disables).
     pub wal_receiver_status_interval: std::time::Duration,
+    /// Minimum delay before applying an incoming commit batch (`Duration::ZERO` disables).
+    pub recovery_min_apply_delay: std::time::Duration,
+    /// Backoff interval before reconnecting after a replication disconnect.
+    pub wal_retrieve_retry_interval: std::time::Duration,
+    /// Maximum delay before canceling conflicting standby reads (`None` = `-1`/unlimited).
+    pub max_standby_streaming_delay: Option<std::time::Duration>,
+    /// Connection string used to connect to the sending primary (`primary_conninfo`).
+    pub primary_conninfo: String,
+    /// Replication slot name configured on the sending primary (`primary_slot_name`).
+    pub primary_slot_name: String,
     /// Strictly `false` by default so diverged sources fail loudly.
     pub allow_full_copy: bool,
     /// Optional fixed standby id (generated randomly and persisted otherwise).
@@ -173,6 +191,11 @@ impl std::fmt::Debug for StandbyConfig {
             .field("io_timeout", &self.io_timeout)
             .field("wal_receiver_timeout", &self.wal_receiver_timeout)
             .field("wal_receiver_status_interval", &self.wal_receiver_status_interval)
+            .field("recovery_min_apply_delay", &self.recovery_min_apply_delay)
+            .field("wal_retrieve_retry_interval", &self.wal_retrieve_retry_interval)
+            .field("max_standby_streaming_delay", &self.max_standby_streaming_delay)
+            .field("primary_conninfo", &(!self.primary_conninfo.is_empty()).then_some("[SET]").unwrap_or(""))
+            .field("primary_slot_name", &self.primary_slot_name)
             .field("allow_full_copy", &self.allow_full_copy)
             .field("standby_id", &self.standby_id)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
@@ -199,6 +222,17 @@ impl StandbyConfig {
             wal_receiver_status_interval: std::time::Duration::from_millis(
                 DEFAULT_WAL_RECEIVER_STATUS_INTERVAL_MS,
             ),
+            recovery_min_apply_delay: std::time::Duration::from_millis(
+                DEFAULT_RECOVERY_MIN_APPLY_DELAY_MS,
+            ),
+            wal_retrieve_retry_interval: std::time::Duration::from_millis(
+                DEFAULT_STANDBY_RECONNECT_INTERVAL_MS,
+            ),
+            max_standby_streaming_delay: Some(std::time::Duration::from_millis(
+                DEFAULT_MAX_STANDBY_STREAMING_DELAY_MS,
+            )),
+            primary_conninfo: String::new(),
+            primary_slot_name: String::new(),
             allow_full_copy: false,
             standby_id: None,
             auth_token: None,
@@ -207,12 +241,26 @@ impl StandbyConfig {
         }
     }
 
-    /// Apply `wal_receiver_timeout` and `wal_receiver_status_interval` from `db`'s server GUCs.
-    pub fn with_database_gucs(mut self, db: &pgarbor::Database) -> Self {
-        if let Some(raw) = db.server_setting("wal_receiver_timeout") {
+    /// Build a [`StandbyConfig`] initialized with PostgreSQL 18.7 defaults (including
+    /// `wal_retrieve_retry_interval = 5000ms`) and apply values from `lookup`.
+    pub fn from_guc_lookup(
+        data_path: impl Into<std::path::PathBuf>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let mut cfg = Self::new("", data_path);
+        cfg.wal_retrieve_retry_interval =
+            std::time::Duration::from_millis(DEFAULT_WAL_RETRIEVE_RETRY_INTERVAL_MS);
+        cfg.apply_guc_lookup(lookup);
+        cfg
+    }
+
+    /// Apply standby replication GUCs from `lookup`.
+    /// When `primary_url` is empty, `primary_conninfo` populates it via [`parse_primary_conninfo_addr`].
+    pub fn apply_guc_lookup(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        if let Some(raw) = lookup("wal_receiver_timeout") {
             self.wal_receiver_timeout = parse_guc_duration_ms(&raw, self.wal_receiver_timeout);
         }
-        if let Some(raw) = db.server_setting("wal_receiver_status_interval") {
+        if let Some(raw) = lookup("wal_receiver_status_interval") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 if let Ok(secs) = trimmed.parse::<u64>()
@@ -225,8 +273,147 @@ impl StandbyConfig {
                     parse_guc_duration_ms(&raw, self.wal_receiver_status_interval);
             }
         }
+        if let Some(raw) = lookup("recovery_min_apply_delay") {
+            self.recovery_min_apply_delay =
+                parse_guc_duration_ms(&raw, self.recovery_min_apply_delay);
+        }
+        if let Some(raw) = lookup("wal_retrieve_retry_interval") {
+            let parsed = parse_guc_duration_ms(&raw, self.wal_retrieve_retry_interval);
+            self.wal_retrieve_retry_interval = parsed.max(std::time::Duration::from_millis(1));
+            self.reconnect_interval = self.wal_retrieve_retry_interval;
+        }
+        if let Some(raw) = lookup("max_standby_streaming_delay") {
+            self.max_standby_streaming_delay =
+                parse_optional_guc_duration_ms(&raw, self.max_standby_streaming_delay);
+        }
+        if let Some(raw) = lookup("primary_conninfo") {
+            self.primary_conninfo = raw;
+            if self.primary_url.trim().is_empty()
+                && let Some(addr) = parse_primary_conninfo_addr(&self.primary_conninfo)
+            {
+                self.primary_url = addr;
+            }
+        }
+        if let Some(raw) = lookup("primary_slot_name") {
+            self.primary_slot_name = raw;
+        }
+    }
+
+    /// Apply standby replication GUCs from `db`'s server settings.
+    pub fn with_database_gucs(mut self, db: &pgarbor::Database) -> Self {
+        self.apply_guc_lookup(|name| db.server_setting(name));
         self
     }
+}
+
+fn parse_optional_guc_duration_ms(
+    raw: &str,
+    default: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let trimmed = raw.trim();
+    if trimmed == "-1" {
+        return None;
+    }
+    let sentinel = std::time::Duration::MAX;
+    let parsed = parse_guc_duration_ms(trimmed, sentinel);
+    if parsed == sentinel {
+        default
+    } else {
+        Some(parsed)
+    }
+}
+
+/// Extract `host:port` from a `primary_conninfo` string in either URL form
+/// (`postgres://`, `postgresql://`, `pgarbor://`, `pgarbor-repl://`) or libpq
+/// keyword/value syntax (including single-quoted values with `\'` and `\\` escapes).
+pub fn parse_primary_conninfo_addr(conninfo: &str) -> Option<String> {
+    let trimmed = conninfo.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let normalized = trimmed
+            .strip_prefix("pgarbor://")
+            .map_or_else(|| trimmed.to_string(), |rest| format!("pgarbor-repl://{rest}"));
+        return parse_primary_url(&normalized).ok();
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut host: Option<String> = None;
+    let mut hostaddr: Option<String> = None;
+    let mut port: Option<String> = None;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut key = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch == '=' || ch.is_ascii_whitespace() {
+                break;
+            }
+            key.push(ch);
+            chars.next();
+        }
+        while chars.peek().is_some_and(char::is_ascii_whitespace) {
+            chars.next();
+        }
+        if key.is_empty() || chars.next() != Some('=') {
+            return None;
+        }
+        while chars.peek().is_some_and(char::is_ascii_whitespace) {
+            chars.next();
+        }
+        let mut val = String::new();
+        if chars.peek() == Some(&'\'') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    val.push(chars.next()?);
+                } else if ch == '\'' {
+                    closed = true;
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch.is_ascii_whitespace() {
+                    break;
+                }
+                chars.next();
+                if ch == '\\' {
+                    val.push(chars.next()?);
+                } else {
+                    val.push(ch);
+                }
+            }
+        }
+        match key.as_str() {
+            "host" => host = Some(val),
+            "hostaddr" => hostaddr = Some(val),
+            "port" => port = Some(val),
+            _ => {}
+        }
+    }
+    let resolved_host = host
+        .filter(|h| !h.is_empty())
+        .or_else(|| hostaddr.filter(|h| !h.is_empty()))?;
+    let port_str = port.filter(|p| !p.is_empty()).unwrap_or_else(|| "5432".to_string());
+    let port_num: u16 = port_str.parse().ok()?;
+    if port_num == 0 {
+        return None;
+    }
+    let formatted_host = if resolved_host.contains(':') && !resolved_host.starts_with('[') {
+        format!("[{resolved_host}]")
+    } else {
+        resolved_host
+    };
+    Some(format!("{formatted_host}:{port_num}"))
 }
 
 /// Parse a PG duration GUC value (`"0"`, plain integer ms, or integer with `ms|s|min|h|d` unit)
