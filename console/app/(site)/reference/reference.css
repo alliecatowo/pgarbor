@@ -1,0 +1,146 @@
+/* SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 */
+.api-ref nav,
+.ref-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 22px;
+  align-items: center;
+}
+.api-ref nav {
+  margin: 30px 0;
+}
+.api-ref nav a,
+.api-ref section > a,
+.api-ref p a {
+  font-weight: 550;
+  color: #14744b;
+}
+.api-ref section[id] {
+  border-top: 1px solid #d9e6dc;
+  padding: 32px 0;
+  scroll-margin-top: 12px;
+}
+.api-ref section[id] h2 {
+  font-size: clamp(20px, 3vw, 32px);
+  letter-spacing: -0.04em;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.api-ref h2 code {
+  font-family: var(--font-geist-mono), monospace;
+}
+.api-ref h3 {
+  font-size: 18px;
+  margin: 24px 0 8px;
+  font-weight: 600;
+}
+.api-ref section p {
+  margin: 15px 0;
+  line-height: 1.6;
+}
+.api-ref dl {
+  margin-bottom: 20px;
+}
+.api-ref dl > div {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) 3fr;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid #e0ebe4;
+}
+.api-ref dd {
+  color: #496456;
+  line-height: 1.5;
+}
+.api-ref dt {
+  font-weight: 560;
+  overflow-wrap: anywhere;
+}
+.ref-heading {
+  justify-content: space-between;
+}
+.api-ref .ref-heading :is(input, select),
+.request-inputs input {
+  min-width: 0;
+  max-width: 100%;
+  padding: 9px;
+  border-radius: 8px;
+  border: 1px solid #bed4c6;
+  background: white;
+  color: #103e2c;
+  font-size: 14px;
+}
+.request-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.request-inputs label {
+  display: grid;
+  gap: 5px;
+  font-size: 14px;
+  font-weight: 540;
+}
+.request-lab {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  margin: 24px 0;
+  font-size: 14px;
+}
+.request-lab > div {
+  min-width: 0;
+}
+.request-editor {
+  margin: 12px 0;
+  overflow: hidden;
+  border: 1px solid #bed4c6;
+  border-radius: 10px;
+}
+.request-lab p[role="alert"] {
+  color: #9a3024;
+}
+.api-ref pre,
+.request-source {
+  background: #0f3529;
+  border-radius: 16px;
+  padding: clamp(16px, 2vw, 26px);
+  color: #e1f7ec;
+}
+.api-ref pre {
+  font:
+    14px/1.65 var(--font-geist-mono),
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.request-source {
+  align-self: start;
+}
+.request-source pre {
+  min-height: 175px;
+  max-height: 370px;
+  overflow: auto;
+  margin: 18px 0;
+  background: #0a281f;
+  padding: 16px;
+}
+.request-source a,
+.request-source p a {
+  color: #b0f9c8;
+  font-weight: 550;
+}
+@media (max-width: 860px) {
+  .request-lab,
+  .api-ref dl > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .api-ref dl > div {
+    gap: 5px;
+  }
+}
+@media (max-width: 490px) {
+  .request-inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -246,7 +246,7 @@ Run a batch of SQL from a trusted backend against your saved project. Each HTTPS
 
 1. In [Projects](/console), open **Connect an app**. Keep **Branch access** on `main` for these examples. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
 2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. The token can run SQL against future saves within its branch scope.
-3. Try this in a Node.js module with the token in the environment. Use positional parameters for values. [Download the OpenAPI 3.1 description](/openapi.json) to generate a client.
+3. Try this in a Node.js module with the token in the environment. Use positional parameters for values. [Try an API request locally](/reference/) or [download the OpenAPI 3.1 description](/openapi.json) to generate a client.
 
 ```js
 const token = process.env.PGARBOR_SQL_TOKEN

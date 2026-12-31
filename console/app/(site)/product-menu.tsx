@@ -3,6 +3,7 @@
 import Link from "next/link";
 import {
   ChevronDown,
+  CodeXml,
   Cloud,
   Building2,
   GitPullRequest,
@@ -40,6 +41,7 @@ export function ProductMenu() {
             [Database, "Starter databases", "templates"],
             [Workflow, "Use cases", "use-cases"],
             [Cable, "Integrations", "integrations"],
+            [CodeXml, "API reference", "reference"],
             [ShieldCheck, "Trust center", "trust"],
             [History, "Changelog", "changelog"],
             [LifeBuoy, "Support", "support"],

@@ -210,6 +210,21 @@ function recoverRows({table, columns, rows, fork}) {
 
 self.onmessage = async ({data}) => {
   try {
+    // API reference runs in a new worker for each batch, without a project image.
+    if (data.reference) {
+      await startEngine(data.modulePort)
+      const raw = data.params === undefined ? exec(data.sql) : exec_params(data.sql, data.params)
+      if (raw.length > 262144) throw Error('Result too large. Add a LIMIT.')
+      const results = check(raw)
+      if (results.length > 16) throw Error('Use at most 16 statements.')
+      if (transaction_status() !== 'I') throw Error('Finish the transaction within the request.')
+      for (const result of results) {
+        result.total = result.rows.length
+        result.rows = result.rows.slice(0, 100)
+      }
+      postMessage({results})
+      return
+    }
     if (data.image) {
       await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkReference } from "./reference-check.mjs";
 import { checkStarters } from "./starters.mjs";
 import { chromium, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
@@ -55,6 +56,7 @@ try {
       "previews",
       "teams",
       "enterprise",
+      "reference",
       "features",
       "use-cases",
       "integrations",
@@ -97,6 +99,7 @@ try {
         if (path === "previews")
           await expect(panel.locator('a[href$=".yml"]')).toHaveCount(3);
       }
+      if (path === "reference") await checkReference(page, layout);
       if (path === "status") {
         const endpoint = "**/api/free/status";
         const now = 1800000000;
@@ -403,13 +406,11 @@ try {
     await page.getByRole("link", { name: "Plan an evaluation →" }).click();
     const planner = page.getByRole("region", { name: "Evaluation planner" });
     const upload = (value) =>
-      planner
-        .getByLabel("Load estimate JSON")
-        .setInputFiles({
-          name: "pgarbor-estimate.json",
-          mimeType: "application/json",
-          buffer: Buffer.from(JSON.stringify(value)),
-        });
+      planner.getByLabel("Load estimate JSON").setInputFiles({
+        name: "pgarbor-estimate.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify(value)),
+      });
     await upload({
       ...annualEstimate,
       recommended: "builder",

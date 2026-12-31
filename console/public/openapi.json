@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "PGArbor Cloud SQL",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Development preview for trusted server apps. The token selects a project or a single preview, with access to one exact branch name or all branches. Preview tokens expire with the preview. Keep credentials out of client-side code."
   },
   "externalDocs": {
@@ -11,6 +11,70 @@
   "servers": [{ "url": "https://pgarbor.vercel.app" }],
   "security": [{ "projectToken": [] }],
   "paths": {
+    "/api/free/metrics": {
+      "get": {
+        "operationId": "scrapeMetrics",
+        "summary": "Scrape project metrics",
+        "description": "Use a dedicated monitoring token from a server. Omit cookies, Origin and query parameters. Leave at least 15 seconds between scrapes per token.",
+        "security": [
+          {
+            "monitoringToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Prometheus project gauges in text format",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, paused or invalid monitoring access"
+          },
+          "403": {
+            "description": "Unexpected headers or query parameters"
+          },
+          "429": {
+            "description": "Scrape or request rate exceeded. Respect Retry-After when present.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/free/status": {
+      "get": {
+        "operationId": "serviceStatus",
+        "summary": "Read service checks",
+        "description": "Public samples from the past seven days, newest first. All timestamps are Unix seconds. Each check returns 1 for pass and 0 for failure. Treat missing data or a latest sample older than 900 seconds as unknown.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Scheduled checks for the web console, gateway and SQL engine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceReport"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request rate exceeded"
+          }
+        }
+      }
+    },
     "/api/free/sql": {
       "post": {
         "operationId": "query",
@@ -87,6 +151,7 @@
       }
     },
     "securitySchemes": {
+      "monitoringToken": {"type":"http","scheme":"bearer","description":"Dedicated project monitoring credential. SQL tokens cannot scrape metrics."},
       "projectToken": {
         "type": "http",
         "scheme": "bearer",
@@ -94,6 +159,56 @@
       }
     },
     "schemas": {
+      "ServiceReport": {
+        "type": "object",
+        "required": [
+          "now",
+          "samples"
+        ],
+        "properties": {
+          "now": {
+            "type": "integer"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "checked",
+                "console",
+                "gateway",
+                "compute"
+              ],
+              "properties": {
+                "checked": {
+                  "type": "integer"
+                },
+                "console": {
+                  "type": "integer",
+                  "enum": [
+                    0,
+                    1
+                  ]
+                },
+                "gateway": {
+                  "type": "integer",
+                  "enum": [
+                    0,
+                    1
+                  ]
+                },
+                "compute": {
+                  "type": "integer",
+                  "enum": [
+                    0,
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
       "Query": {
         "type": "object",
         "additionalProperties": false,
@@ -117,10 +232,11 @@
             "description": "Case-sensitive branch. A single-branch grant requires this name to match. Omitted requests target main.",
             "default": "main"
           },
-          "save": { "type": "boolean", "default": false },
+          "save": { "type": "boolean", "default": false, "description": "Persist the batch with a writable grant. Defaults to false." },
           "revision": {
             "type": "integer",
             "format": "int64",
+            "description": "Required for saves. If supplied, must match the current file revision.",
             "minimum": 1,
             "maximum": 9007199254740991
           }

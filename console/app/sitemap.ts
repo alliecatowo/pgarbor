@@ -13,6 +13,7 @@ export default function sitemap() {
     "/integrations/",
     "/trust/",
     "/changelog/",
+    "/reference/",
     "/status/",
     "/support/",
     "/install/",
