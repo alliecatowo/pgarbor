@@ -312,7 +312,7 @@ impl Planning<'_> {
         let parts = Rc::new(parts);
         let input = below.clone();
         let path = Path::new(st, cost, rows, self.width, move |st| parts.node(st, strategy, |st| input.build(st)));
-        out.add(Path { order, disabled, ..path });
+        out.add(Path { disabled, order, ..path });
         Ok(())
     }
 

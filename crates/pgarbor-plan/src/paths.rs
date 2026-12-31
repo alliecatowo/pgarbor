@@ -71,7 +71,7 @@ impl Path {
             st.below = Default::default();
             Ok(node.clone())
         });
-        Path { order, disabled, safe, ..path }
+        Path { disabled, order, safe, ..path }
     }
 
     /// A step above `self` that reads all of its rows, with the same order.

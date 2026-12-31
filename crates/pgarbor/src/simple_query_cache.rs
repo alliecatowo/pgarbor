@@ -410,7 +410,6 @@ impl Session {
             notices: bind_notices,
             views,
             depends_on_role,
-            ..
         } = bound;
         let query_id = guc_snap
             .identifies_queries

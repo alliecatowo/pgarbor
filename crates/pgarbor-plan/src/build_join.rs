@@ -193,7 +193,8 @@ pub(super) fn inline_simple_range_funcs(st: &mut PlannerState, sel: &BoundSelect
         if cur.from.len() < 2 {
             break;
         }
-        let FromItem::Range(rt) = cur.from[idx] else {
+        let cur_idx = idx;
+        let FromItem::Range(rt) = cur.from[cur_idx] else {
             idx += 1;
             continue;
         };
