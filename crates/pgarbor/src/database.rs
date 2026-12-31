@@ -43,6 +43,11 @@ use crate::notify::NotifyHub;
 use crate::session::Session;
 use crate::types::{OpenOptions, RoleAuth, SessionOptions};
 
+#[path = "database_log.rs"]
+mod database_log;
+pub(crate) use database_log::emit_server_log;
+use database_log::server_setting_inner;
+
 /// Shared state of an open database.
 pub(crate) struct DbInner {
     pub(crate) engine: Arc<Engine>,
@@ -71,80 +76,13 @@ pub(crate) struct DbInner {
     /// The replication origin each backend has set up, and the remote position its commit will reach.
     pub(crate) origin_sessions: Mutex<std::collections::HashMap<i32, (pgarbor_common::Oid, Option<u64>)>>,
     /// See [`Database::on_server_log`].
-    log_sink: Mutex<Option<ServerLog>>,
+    pub(super) log_sink: Mutex<Option<ServerLog>>,
 }
 
 type ServerLog = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
-
-fn server_setting_inner(inner: &DbInner, name: &str) -> Option<String> {
-    if let Some((_, v)) = inner.opts.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-        return Some(v.clone());
-    }
-    let loaded = inner.server.current();
-    loaded.entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
-}
-
-fn format_stderr_log_line_with(tz: &str, template: &str, message: &str) -> String {
-    let unix_ms = pgarbor_common::time::SystemTime::now()
-        .duration_since(pgarbor_common::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0);
-    let ctx = crate::log_prefix::LogPrefixContext {
-        unix_ms,
-        tz,
-        pid: pgarbor_common::time::process_id(),
-        user: "",
-        database: "",
-        app_name: "",
-        remote_host: "",
-        remote_host_port: "",
-        sqlstate: "",
-        backend_type: "",
-        is_session: false,
-    };
-    let prefix = crate::log_prefix::format_log_line_prefix(template, &ctx);
-    let trimmed = message.strip_suffix('\n').unwrap_or(message);
-    if !trimmed.contains('\n') {
-        return format!("{prefix}{message}");
-    }
-    let mut out = String::with_capacity(prefix.len() + message.len() + 8);
-    let mut lines = trimmed.split('\n');
-    if let Some(first) = lines.next() {
-        out.push_str(&prefix);
-        out.push_str(first);
-    }
-    for line in lines {
-        out.push('\n');
-        out.push('\t');
-        out.push_str(line);
-    }
-    if message.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-fn format_stderr_log_line_inner(inner: &DbInner, message: &str) -> String {
-    let tz = server_setting_inner(inner, "log_timezone").unwrap_or_else(|| "UTC".to_string());
-    let template = server_setting_inner(inner, "log_line_prefix").unwrap_or_else(|| "%m [%p] ".to_string());
-    format_stderr_log_line_with(&tz, &template, message)
-}
-
-pub(crate) fn emit_server_log(inner: &DbInner, message: &str) {
-    let sink = inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match sink {
-        Some(sink) => sink(message),
-        // A closed standard error loses the message, no more.
-        None => {
-            use std::io::Write as _;
-            let line = format_stderr_log_line_inner(inner, message);
-            let _ = writeln!(std::io::stderr(), "{line}");
-        }
-    }
-}
 
 /// Called when `pg_reload_conf()` reloads server configuration.
 type ConfigReloadHook = Box<dyn Fn() -> Result<()> + Send + Sync>;
@@ -310,90 +248,6 @@ impl Database {
             };
             self.server_log(&crate::stmt_log::format_server_error(&err, verbosity));
         }
-    }
-
-    pub(crate) fn log_error_verbosity(&self) -> crate::stmt_log::LogErrorVerbosity {
-        self.server_setting("log_error_verbosity")
-            .map(|v| crate::stmt_log::LogErrorVerbosity::parse(&v))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn log_min_messages(&self) -> crate::stmt_log::LogMessageLevel {
-        self.server_setting("log_min_messages")
-            .map(|v| crate::stmt_log::LogMessageLevel::parse(&v))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn log_timezone_setting(&self) -> String {
-        self.server_setting("log_timezone").unwrap_or_else(|| "UTC".to_string())
-    }
-
-    pub(crate) fn log_line_prefix_template(&self) -> String {
-        self.server_setting("log_line_prefix").unwrap_or_else(|| "%m [%p] ".to_string())
-    }
-
-    /// Format a server log message with `log_line_prefix` and `log_timezone` for stderr output.
-    /// Continuation lines after `\n` are prefixed with `\t` per PostgreSQL `elog.c`.
-    pub fn format_stderr_log_line(&self, message: &str) -> String {
-        format_stderr_log_line_with(&self.log_timezone_setting(), &self.log_line_prefix_template(), message)
-    }
-
-    pub(crate) fn server_log_at(&self, level: crate::stmt_log::LogMessageLevel, message: &str) {
-        if level >= self.log_min_messages() {
-            emit_server_log(&self.inner, message);
-        }
-    }
-
-    pub fn server_log(&self, message: &str) {
-        self.server_log_at(crate::stmt_log::LogMessageLevel::from_prefix(message), message);
-    }
-
-    /// Server version as an integer (`server_version_num`, `180007` for PostgreSQL 18.7).
-    pub fn server_version_num(&self) -> i32 {
-        self.server_setting("server_version_num")
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(180007)
-    }
-
-    /// Log a standby recovery conflict wait when `log_recovery_conflict_waits` is `on`.
-    pub fn log_recovery_conflict_wait(&self, reason: &str, elapsed_ms: f64) {
-        let enabled = self
-            .server_setting("log_recovery_conflict_waits")
-            .and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten())
-            .unwrap_or(false);
-        if enabled {
-            self.server_log(&format!("LOG:  recovery still waiting after {elapsed_ms:.3} ms: {reason}"));
-        }
-    }
-
-    /// Configured `log_startup_progress_interval` in milliseconds (default `10_000`; `0` disables).
-    pub fn startup_progress_interval_ms(&self) -> i64 {
-        self.server_setting("log_startup_progress_interval")
-            .and_then(|v| {
-                let def = crate::guc_def::find_def("log_startup_progress_interval")?;
-                crate::guc_value::parse_int(def, &v).ok()
-            })
-            .unwrap_or(10_000)
-    }
-
-    /// Log a startup progress update when `log_startup_progress_interval` is enabled and reached.
-    pub fn log_startup_progress(&self, phase: &str, elapsed_ms: f64) {
-        let interval = self.startup_progress_interval_ms();
-        if interval > 0 && elapsed_ms >= interval as f64 {
-            let secs = elapsed_ms / 1000.0;
-            self.server_log(&format!("LOG:  {phase}, elapsed time: {secs:.2} s"));
-        }
-    }
-
-    /// Weak-referenced logger closure for core subsystems (avoids `DbInner` -> `Engine` -> `DbInner` cycles).
-    pub(crate) fn lock_wait_logger(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let weak = Arc::downgrade(&self.inner);
-        Arc::new(move |message| {
-            if let Some(inner) = weak.upgrade() {
-                let db = Database::background(inner);
-                db.server_log_at(crate::stmt_log::LogMessageLevel::from_prefix(message), message);
-            }
-        })
     }
 
     /// Effective server-level value of a GUC from startup `-c` settings or `ALTER SYSTEM` / reload
@@ -607,109 +461,8 @@ fn bootstrap_initial_branch_if_needed(db: &Database) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{MemVfs, SyncMode, Vfs};
-
-    /// A database built straight on the engine, without the catalog bootstrap (which lives in
-    /// API-05), so cancel and close paths can run on their own.
-    fn raw_db() -> Database {
-        let opts = OpenOptions { vfs: Some(Arc::new(MemVfs::new())), sync: SyncMode::Off, ..OpenOptions::default() };
-        let path = PathBuf::from("/t/raw.pga");
-        let engine = Engine::create(&path, &opts.to_engine_options()).unwrap();
-        Database::from_engine(engine, opts, path)
-    }
-
-    #[test]
-    fn open_missing_file_is_58p01() {
-        let opts = OpenOptions { vfs: Some(Arc::new(MemVfs::new())), sync: SyncMode::Off, ..OpenOptions::default() };
-        let err = Database::open("/t/missing.pga", opts).unwrap_err();
-        assert_eq!(err.sqlstate.code(), "58P01");
-    }
-
-    #[test]
-    fn cancel_with_wrong_secret_returns_false() {
-        let db = raw_db();
-        assert!(!db.cancel_request(424242, &[1, 2, 3, 4]).unwrap());
-    }
-
-    #[test]
-    fn close_is_idempotent() {
-        let db = raw_db();
-        db.close().unwrap();
-        db.close().unwrap();
-        assert!(db.engine().is_closed());
-    }
-
-    #[test]
-    fn in_memory_session_main() {
-        let db = Database::in_memory().unwrap();
-        let _s = db.session("main", SessionOptions::default()).unwrap();
-    }
-
-    #[test]
-    fn create_over_existing_file_is_58p02() {
-        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
-        let opts = OpenOptions { vfs: Some(vfs.clone()), sync: SyncMode::Off, ..OpenOptions::default() };
-        Database::create("/t/dup.pga", opts.clone()).unwrap();
-        let err = Database::create("/t/dup.pga", opts).unwrap_err();
-        assert_eq!(err.sqlstate.code(), "58P02");
-    }
-
-    #[test]
-    fn open_after_create_and_close_sees_catalog() {
-        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
-        let opts = OpenOptions { vfs: Some(vfs.clone()), sync: SyncMode::Off, ..OpenOptions::default() };
-        let db = Database::create("/t/rt.pga", opts.clone()).unwrap();
-        db.close().unwrap();
-        drop(db);
-        let db2 = Database::open("/t/rt.pga", opts).unwrap();
-        let mut s = db2.session("main", SessionOptions::default()).unwrap();
-        s.simple_query("SELECT 1").unwrap();
-    }
-
-    #[test]
-    fn ephemeral_branch_cleans_up_on_drop_and_isolates_writes() {
-        let db = Database::in_memory().unwrap();
-        {
-            let mut s = db.session("main", SessionOptions::default()).unwrap();
-            s.simple_query("CREATE TABLE items(id int primary key)").unwrap();
-        }
-        let branch_name = {
-            let scratch = db.ephemeral_branch("main").unwrap();
-            assert!(scratch.name().starts_with("ephemeral-"));
-            let name = scratch.name().to_string();
-            {
-                let mut s = scratch.open_session(SessionOptions::default()).unwrap();
-                s.simple_query("INSERT INTO items VALUES (1)").unwrap();
-                s.simple_query("CREATE TABLE scratch_only(x int)").unwrap();
-            }
-            let diff = scratch.diff(&pgarbor_branches::DiffBase::ForkPoint).unwrap();
-            assert!(diff.schema.iter().any(|c| c.name == "public.scratch_only"));
-            let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
-            assert!(live.contains(&name));
-            name
-        };
-        let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
-        assert!(!live.contains(&branch_name));
-        let mut main = db.session("main", SessionOptions::default()).unwrap();
-        let out = main.simple_query("SELECT count(*) FROM items").unwrap();
-        assert_eq!(out[0].result.rows().len(), 1);
-        assert!(main.simple_query("SELECT * FROM scratch_only").is_err());
-    }
-
-    #[test]
-    fn ephemeral_branch_keep_preserves_branch() {
-        let db = Database::in_memory().unwrap();
-        let kept = {
-            let scratch = db.ephemeral_branch("main").unwrap();
-            scratch.keep()
-        };
-        let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
-        assert!(live.contains(&kept));
-        db.delete_branch(&kept, false).unwrap();
-    }
-}
+#[path = "database_tests.rs"]
+mod tests;
 
 /// The lock file a server of the database at `db` writes, PostgreSQL's `postmaster.pid`.
 pub fn server_lock_file(db: &std::path::Path) -> std::path::PathBuf {

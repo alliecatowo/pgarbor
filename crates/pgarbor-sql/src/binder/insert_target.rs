@@ -162,7 +162,7 @@ pub(super) fn bind_path(
     let mut path: Vec<Step> = Vec::new();
     let mut cur = col.ty;
     // PG names the innermost field reached so far as the "column" of the next field step.
-    let mut target_name = col.name.to_string();
+    let mut target_name = col.name.clone();
     let mut i = 0usize;
     while i < pieces.len() {
         match &pieces[i] {

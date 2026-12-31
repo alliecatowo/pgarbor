@@ -389,7 +389,7 @@ pub(crate) fn fill_os_random(out: &mut [u8]) -> io::Result<()> {
         for chunk in out.chunks_mut(256) {
             // SAFETY: `chunk` is valid for `chunk.len() <= 256` writable bytes as required by
             // `getentropy(2)`.
-            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }

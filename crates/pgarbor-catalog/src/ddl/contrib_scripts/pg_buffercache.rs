@@ -12,7 +12,7 @@ pub(crate) static SCRIPTS: &[Script] = &[];
 
 /// Follow-up SQL defining `pg_buffercache` 1.6 functions, views, and grants.
 pub(crate) static SQL: &[&str] = &[
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_pages()
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_pages()
     RETURNS SETOF record
     LANGUAGE plpgsql
     VOLATILE
@@ -92,17 +92,17 @@ pub(crate) static SQL: &[&str] = &[
         LEFT JOIN rel_pages rp ON rp.bufferid = b.bufferid
         ORDER BY b.bufferid;
     END;
-    $$"#,
-    r#"CREATE VIEW pg_buffercache AS
+    $$",
+    r"CREATE VIEW pg_buffercache AS
         SELECT P.* FROM pg_buffercache_pages() AS P
         (bufferid integer, relfilenode oid, reltablespace oid, reldatabase oid,
          relforknumber int2, relblocknumber int8, isdirty bool, usagecount int2,
-         pinning_backends int4)"#,
+         pinning_backends int4)",
     "REVOKE ALL ON FUNCTION pg_buffercache_pages() FROM PUBLIC",
     "REVOKE ALL ON pg_buffercache FROM PUBLIC",
     "GRANT EXECUTE ON FUNCTION pg_buffercache_pages() TO pg_monitor",
     "GRANT SELECT ON pg_buffercache TO pg_monitor",
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_numa_pages()
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_numa_pages()
     RETURNS SETOF record
     LANGUAGE plpgsql
     VOLATILE
@@ -112,15 +112,15 @@ pub(crate) static SQL: &[&str] = &[
         RAISE EXCEPTION 'libnuma initialization failed or NUMA is not supported on this platform'
             USING ERRCODE = '0A000';
     END;
-    $$"#,
-    r#"CREATE VIEW pg_buffercache_numa AS
+    $$",
+    r"CREATE VIEW pg_buffercache_numa AS
         SELECT P.* FROM pg_buffercache_numa_pages() AS P
-        (bufferid integer, os_page_num bigint, numa_node integer)"#,
+        (bufferid integer, os_page_num bigint, numa_node integer)",
     "REVOKE ALL ON FUNCTION pg_buffercache_numa_pages() FROM PUBLIC",
     "REVOKE ALL ON pg_buffercache_numa FROM PUBLIC",
     "GRANT EXECUTE ON FUNCTION pg_buffercache_numa_pages() TO pg_monitor",
     "GRANT SELECT ON pg_buffercache_numa TO pg_monitor",
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_summary(
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_summary(
         OUT buffers_used int4,
         OUT buffers_unused int4,
         OUT buffers_dirty int4,
@@ -201,10 +201,10 @@ pub(crate) static SQL: &[&str] = &[
             usagecount_avg := NULL;
         END IF;
     END;
-    $$"#,
+    $$",
     "REVOKE ALL ON FUNCTION pg_buffercache_summary() FROM PUBLIC",
     "GRANT EXECUTE ON FUNCTION pg_buffercache_summary() TO pg_monitor",
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_usage_counts(
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_usage_counts(
         OUT usage_count int4,
         OUT buffers int4,
         OUT dirty int4,
@@ -290,10 +290,10 @@ pub(crate) static SQL: &[&str] = &[
         usage_count := 4; buffers := v_c4::integer; dirty := 0; pinned := 0; RETURN NEXT;
         usage_count := 5; buffers := v_c5::integer; dirty := 0; pinned := 0; RETURN NEXT;
     END;
-    $$"#,
+    $$",
     "REVOKE ALL ON FUNCTION pg_buffercache_usage_counts() FROM PUBLIC",
     "GRANT EXECUTE ON FUNCTION pg_buffercache_usage_counts() TO pg_monitor",
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_evict(
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_evict(
         IN int,
         OUT buffer_evicted boolean,
         OUT buffer_flushed boolean
@@ -331,7 +331,7 @@ pub(crate) static SQL: &[&str] = &[
         buffer_evicted := ($1 <= COALESCE(v_used, 0));
         buffer_flushed := false;
     END;
-    $$"#,
+    $$",
     r#"CREATE OR REPLACE FUNCTION pg_buffercache_evict_relation(
         IN regclass,
         OUT buffers_evicted int4,
@@ -395,7 +395,7 @@ pub(crate) static SQL: &[&str] = &[
         buffers_skipped := 0;
     END;
     $$"#,
-    r#"CREATE OR REPLACE FUNCTION pg_buffercache_evict_all(
+    r"CREATE OR REPLACE FUNCTION pg_buffercache_evict_all(
         OUT buffers_evicted int4,
         OUT buffers_flushed int4,
         OUT buffers_skipped int4
@@ -419,5 +419,5 @@ pub(crate) static SQL: &[&str] = &[
         buffers_flushed := 0;
         buffers_skipped := 0;
     END;
-    $$"#,
+    $$",
 ];

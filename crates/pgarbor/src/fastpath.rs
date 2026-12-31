@@ -111,7 +111,7 @@ impl Session {
                     .namespace(namespace)
                     .map(|n| n.name.clone())
                     .ok_or_else(|| PgError::internal(format!("cache lookup failed for schema {namespace}")))?;
-                quote_identifier(&name)?.to_string()
+                quote_identifier(&name)?
             }
             None => format!("\"{PINNED_FUNCTION}{function}\""),
         };

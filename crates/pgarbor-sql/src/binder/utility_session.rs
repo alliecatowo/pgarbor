@@ -113,7 +113,7 @@ fn words_match(parts: &[Ident], words: &[&str]) -> bool {
 /// the client wrote; string literals give their contents; `TRUE`/`FALSE` give `true`/`false`.
 fn render_value(v: &Value, pos: Option<u32>) -> Result<String> {
     match v {
-        Value::Number(n, _) => Ok(n.to_string()),
+        Value::Number(n, _) => Ok(n.clone()),
         Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
         Value::Boolean(true) => Ok("true".to_string()),
         Value::Boolean(false) => Ok("false".to_string()),

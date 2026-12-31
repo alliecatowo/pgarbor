@@ -175,7 +175,11 @@ pub(super) fn stage_tokens(
         }
         let (ast_toks, set_groups) = fk_set_opts::extract(&ast_toks);
         fk_set_groups = set_groups;
-        Parsed::Ast(Box::new(parse_ast_chunk(&ast_toks, src)?))
+        let (stmt, alter_ops) = parse_ast_chunk(&ast_toks, src)?;
+        if !alter_ops.is_empty() {
+            table_layout.get_or_insert_with(TableLayout::default).alter_ops = alter_ops;
+        }
+        Parsed::Ast(Box::new(stmt))
     };
 
     Ok(Staged {

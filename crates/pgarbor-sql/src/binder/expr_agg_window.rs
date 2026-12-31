@@ -120,7 +120,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     if !is_agg && resolved.oid >= FIRST_NORMAL_OID {
         // A declared window function takes named arguments and defaults as any function does.
         let name = bare_name(&f.name);
-        let call = expr_func::build_call(b, resolved, &name, args.to_vec(), variadic_kw, false, pos)?;
+        let call = expr_func::build_call(b, resolved, &name, args.clone(), variadic_kw, false, pos)?;
         ret = call.ty;
         let ExprKind::FuncCall(call) = call.kind else {
             return Err(PgError::internal("a declared window function did not bind as a call"));

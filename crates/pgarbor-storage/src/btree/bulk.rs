@@ -57,7 +57,7 @@ fn max_key_in(src: &dyn PageSource, root: PageId) -> Result<Option<Vec<u8>>> {
                 if nkeys == 0 {
                     return Ok(None);
                 }
-                let span = leaf_cell_at(id, &page.payload, slots_end, nkeys - 1, page.payload.len() <= u32::MAX as usize)?;
+                let span = leaf_cell_at(id, &page.payload, slots_end, nkeys - 1, u32::try_from(page.payload.len()).is_ok())?;
                 return Ok(Some(span_key(&page.payload, &span).to_vec()));
             }
             PageKind::Internal => {
@@ -80,7 +80,7 @@ fn tree_meta(src: &dyn PageSource, root: PageId) -> Result<(u16, Vec<u8>)> {
             if nkeys == 0 {
                 return Err(error::invalid_page(root, "empty leaf in subtree splice"));
             }
-            let span = leaf_cell_at(root, &page.payload, slots_end, 0, page.payload.len() <= u32::MAX as usize)?;
+            let span = leaf_cell_at(root, &page.payload, slots_end, 0, u32::try_from(page.payload.len()).is_ok())?;
             return Ok((0, span_key(&page.payload, &span).to_vec()));
         }
         PageKind::Internal => {
@@ -98,7 +98,7 @@ fn tree_meta(src: &dyn PageSource, root: PageId) -> Result<(u16, Vec<u8>)> {
                 if nkeys == 0 {
                     return Err(error::invalid_page(id, "empty leaf in subtree splice"));
                 }
-                let span = leaf_cell_at(id, &p.payload, slots_end, 0, p.payload.len() <= u32::MAX as usize)?;
+                let span = leaf_cell_at(id, &p.payload, slots_end, 0, u32::try_from(p.payload.len()).is_ok())?;
                 return Ok((level, span_key(&p.payload, &span).to_vec()));
             }
             PageKind::Internal => {

@@ -159,7 +159,7 @@ fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Re
                 let ExprKind::Op(o) = &column.kind else { return Err(malformed()) };
                 let [own, selected] = o.args.as_slice() else { return Err(malformed()) };
                 left.push(own);
-                name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.to_string();
+                name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.clone();
             }
             (left, name)
         }

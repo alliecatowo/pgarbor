@@ -53,7 +53,6 @@
 //! [`bind_alter_view`]: `RENAME TO`, `RENAME COLUMN`, `OWNER TO`, `SET SCHEMA`, `SET (opt=..)`/`RESET`, `ALTER COLUMN .. SET
 //! DEFAULT` -> as above with `keyword = View`. [`bind_alter_index`]: `RENAME TO`, `SET (..)`/`RESET (..)`,
 //! `ATTACH PARTITION` (0A000), `ALTER COLUMN SET STATISTICS`.
-use crate::parser::{ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{ObjectAddress, RelKind};
@@ -493,7 +492,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
     let is_add = |op: &AlterTableOperation| {
         matches!(op, AlterTableOperation::AddColumn { .. } | AlterTableOperation::AddConstraint { .. })
     };
-    let added = b.table_layout.take().unwrap_or_default().elements;
+    let added = b.table_layout.as_mut().map(|l| std::mem::take(&mut l.elements)).unwrap_or_default();
     let index_clauses = added.iter().flat_map(|e| &e.clauses).any(|c| !c.index_options.is_empty() || c.index_tablespace.is_some());
     if index_clauses && added.len() != at.operations.iter().filter(|op| is_add(op)).count() {
         return Err(not_implemented("ALTER TABLE ADD of an index constraint with options next to this other ADD"));
@@ -528,7 +527,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
                 )));
             }
             other => {
-                if let Some(action) = disallowed_action(kind, other) {
+                if let Some(action) = disallowed_action(b.table_layout.as_ref(), kind, other) {
                     // `lookup_target` calls every index an `Index`; the refusal names the real kind.
                     let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k);
                     return Err(errors::alter_action_not_supported(

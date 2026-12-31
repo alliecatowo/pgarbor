@@ -228,7 +228,7 @@ impl BitString {
     }
 
     pub(crate) fn valid_packed(len: u32, bytes: &[u8]) -> bool {
-        len <= i32::MAX as u32
+        i32::try_from(len).is_ok()
             && bytes.len() == (len as usize).div_ceil(8)
             && bytes.last().is_none_or(|b| b & !Self::last_mask(len) == 0)
     }

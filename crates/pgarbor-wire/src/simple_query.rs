@@ -78,7 +78,7 @@ fn matches_plain_scalar(oid: u32, d: &Datum) -> bool {
         (oids::INT2, Datum::Int2(_)) => true,
         (oids::INT4, Datum::Int4(_)) => true,
         (oids::INT8, Datum::Int8(_)) => true,
-        (oids::TEXT, Datum::Text(s)) => s.len() <= i32::MAX as usize && !has_raw_bytes(s),
+        (oids::TEXT, Datum::Text(s)) => i32::try_from(s.len()).is_ok() && !has_raw_bytes(s),
         _ => false,
     }
 }

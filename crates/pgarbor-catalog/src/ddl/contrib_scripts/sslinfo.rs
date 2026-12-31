@@ -9,7 +9,7 @@ pub(crate) static SCRIPTS: &[Script] = &[];
 
 /// Follow-up SQL defining `sslinfo` 1.2 functions.
 pub(crate) static SQL: &[&str] = &[
-    r#"CREATE OR REPLACE FUNCTION ssl_is_used()
+    r"CREATE OR REPLACE FUNCTION ssl_is_used()
     RETURNS boolean
     LANGUAGE sql
     VOLATILE
@@ -20,8 +20,8 @@ pub(crate) static SQL: &[&str] = &[
             (SELECT s.ssl FROM pg_catalog.pg_stat_ssl s WHERE s.pid = pg_catalog.pg_backend_pid()),
             false
         )
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_version()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_version()
     RETURNS text
     LANGUAGE sql
     VOLATILE
@@ -31,8 +31,8 @@ pub(crate) static SQL: &[&str] = &[
         SELECT CASE WHEN s.ssl THEN s.version ELSE NULL END
           FROM pg_catalog.pg_stat_ssl s
          WHERE s.pid = pg_catalog.pg_backend_pid()
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_cipher()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_cipher()
     RETURNS text
     LANGUAGE sql
     VOLATILE
@@ -42,8 +42,8 @@ pub(crate) static SQL: &[&str] = &[
         SELECT CASE WHEN s.ssl THEN s.cipher ELSE NULL END
           FROM pg_catalog.pg_stat_ssl s
          WHERE s.pid = pg_catalog.pg_backend_pid()
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_client_cert_present()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_client_cert_present()
     RETURNS boolean
     LANGUAGE sql
     VOLATILE
@@ -56,8 +56,8 @@ pub(crate) static SQL: &[&str] = &[
               WHERE s.pid = pg_catalog.pg_backend_pid()),
             false
         )
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_client_serial()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_client_serial()
     RETURNS numeric
     LANGUAGE sql
     VOLATILE
@@ -71,8 +71,8 @@ pub(crate) static SQL: &[&str] = &[
                END
           FROM pg_catalog.pg_stat_ssl s
          WHERE s.pid = pg_catalog.pg_backend_pid()
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_client_dn()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_client_dn()
     RETURNS text
     LANGUAGE sql
     VOLATILE
@@ -86,8 +86,8 @@ pub(crate) static SQL: &[&str] = &[
                END
           FROM pg_catalog.pg_stat_ssl s
          WHERE s.pid = pg_catalog.pg_backend_pid()
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_issuer_dn()
+    $$",
+    r"CREATE OR REPLACE FUNCTION ssl_issuer_dn()
     RETURNS text
     LANGUAGE sql
     VOLATILE
@@ -101,7 +101,7 @@ pub(crate) static SQL: &[&str] = &[
                END
           FROM pg_catalog.pg_stat_ssl s
          WHERE s.pid = pg_catalog.pg_backend_pid()
-    $$"#,
+    $$",
     r#"CREATE OR REPLACE FUNCTION ssl_client_dn_field(text)
     RETURNS text
     LANGUAGE plpgsql
@@ -272,7 +272,7 @@ pub(crate) static SQL: &[&str] = &[
         RETURN NULL;
     END;
     $$"#,
-    r#"CREATE OR REPLACE FUNCTION ssl_extension_info(
+    r"CREATE OR REPLACE FUNCTION ssl_extension_info(
         OUT name text,
         OUT value text,
         OUT critical boolean
@@ -285,5 +285,5 @@ pub(crate) static SQL: &[&str] = &[
     BEGIN
         RETURN;
     END;
-    $$"#,
+    $$",
 ];

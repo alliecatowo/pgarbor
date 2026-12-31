@@ -89,7 +89,7 @@ pub(super) fn hnsw_build_from_rows(
                 .unwrap_or(0)
         };
     }
-    if store.safe_f32 && n <= u32::MAX as usize {
+    if store.safe_f32 && u32::try_from(n).is_ok() {
         let input = DenseBuildInput {
             rowids: &rowids,
             elems: &store.elems,

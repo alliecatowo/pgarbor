@@ -456,7 +456,7 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
         return Err(PgError::internal("CURRENT OF without its arguments"));
     };
     let name = match crate::eval::eval(ex, cursor, &[])? {
-        Datum::Text(name) => name.to_string(),
+        Datum::Text(name) => name.clone(),
         _ => {
             let number = match &cursor.kind {
                 ExprKind::Param(n) => *n,
@@ -468,7 +468,7 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     let Datum::Oid(table) = crate::eval::eval(ex, table, &[])? else {
         return Err(PgError::internal("CURRENT OF without a table"));
     };
-    let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.to_string()).unwrap_or_default();
+    let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.clone()).unwrap_or_default();
     with_portal(ex.cx.se.services.session_key(), ex.cx.txn.txn_id(), &name, |p| p.row_of(table, &table_name))
 }
 

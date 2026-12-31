@@ -551,7 +551,7 @@ fn bind_with(b: &mut Binder, with: &[Expr]) -> Result<Vec<String>> {
 fn value_text(b: &mut Binder, e: &Expr, pos: Option<u32>) -> Result<String> {
     match e {
         Expr::Value(ValueWithSpan { value, .. }) => match value {
-            Value::Number(n, _) => Ok(n.to_string()),
+            Value::Number(n, _) => Ok(n.clone()),
             Value::SingleQuotedString(s) => Ok(s.clone()),
             Value::Boolean(v) => Ok(if *v { "true".to_string() } else { "false".to_string() }),
             _ => Err(diag::syntax("syntax error", pos)),

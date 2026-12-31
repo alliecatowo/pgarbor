@@ -142,7 +142,7 @@ pub(crate) static SQL: &[&str] = &[
         RETURN v_last - v_first + 1;
     END;
     $$"#,
-    r#"CREATE OR REPLACE FUNCTION autoprewarm_start_worker()
+    r"CREATE OR REPLACE FUNCTION autoprewarm_start_worker()
     RETURNS void
     LANGUAGE plpgsql
     VOLATILE
@@ -153,8 +153,8 @@ pub(crate) static SQL: &[&str] = &[
         RAISE EXCEPTION 'autoprewarm is disabled'
             USING ERRCODE = '55000';
     END;
-    $$"#,
-    r#"CREATE OR REPLACE FUNCTION autoprewarm_dump_now()
+    $$",
+    r"CREATE OR REPLACE FUNCTION autoprewarm_dump_now()
     RETURNS bigint
     LANGUAGE plpgsql
     VOLATILE
@@ -165,5 +165,5 @@ pub(crate) static SQL: &[&str] = &[
         RAISE EXCEPTION 'autoprewarm_dump_now is not supported'
             USING ERRCODE = '0A000';
     END;
-    $$"#,
+    $$",
 ];

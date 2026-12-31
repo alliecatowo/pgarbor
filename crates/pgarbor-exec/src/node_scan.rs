@@ -187,7 +187,7 @@ pub(crate) fn lock_virtual_relation(ex: &mut Executor, relid: Oid) -> Result<()>
     if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? {
         return Ok(());
     }
-    let name = ex.cx.se.env.snapshot().relation(relid).map(|r| r.name.to_string()).unwrap_or_default();
+    let name = ex.cx.se.env.snapshot().relation(relid).map(|r| r.name.clone()).unwrap_or_default();
     Err(error::relation_lock_not_available(&name))
 }
 

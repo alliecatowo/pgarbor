@@ -271,7 +271,7 @@ pub fn prepared_records(dir: &dyn KvRead) -> Result<Vec<(String, Vec<u8>)>> {
         let Some(gid) = key.strip_prefix(prefix.as_slice()) else { break };
         let gid = String::from_utf8(gid.to_vec())
             .map_err(|_| PgError::corruption("invalid identifier of a prepared transaction"))?;
-        out.push((gid, value.to_vec()));
+        out.push((gid, value));
     }
     Ok(out)
 }

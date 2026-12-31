@@ -1,9 +1,11 @@
-//! HTTP/1.1 deadline stream, response parser, and chunked decoder shared by `s3_store` and `oci_store`.
+//! HTTP/HTTPS 1.1 deadline stream, response parser, and chunked decoder shared by `s3_store` and `oci_store`.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pgarbor_common::{PgError, SqlState};
+use pgarbor_wire::tls_client::{connect_tls_tcp, TlsStream};
 
 use super::{is_retryable_io, resolve_with_deadline, HttpResponse, ParsedEndpoint};
 
@@ -15,7 +17,16 @@ fn io_err(ctx: &str, e: &std::io::Error) -> (PgError, bool) {
     (PgError::io(ctx, e), is_retryable_io(e))
 }
 
-struct DeadlineStream { inner: TcpStream, deadline: Instant, service: &'static str }
+enum DeadlineStreamKind {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
+struct DeadlineStream {
+    inner: DeadlineStreamKind,
+    deadline: Instant,
+    service: &'static str,
+}
 
 impl DeadlineStream {
     fn remaining(&self) -> std::io::Result<Duration> {
@@ -28,13 +39,31 @@ impl DeadlineStream {
         }
         Ok(self.deadline - now)
     }
+
+    fn apply_timeout(&mut self) -> std::io::Result<()> {
+        let rem = self.remaining()?;
+        match &self.inner {
+            DeadlineStreamKind::Plain(s) => {
+                s.set_read_timeout(Some(rem))?;
+                s.set_write_timeout(Some(rem))
+            }
+            DeadlineStreamKind::Tls(s) => {
+                s.set_read_timeout(Some(rem))?;
+                s.set_write_timeout(Some(rem))
+            }
+        }
+    }
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            self.inner.set_read_timeout(Some(self.remaining()?))?;
-            match self.inner.read(buf) {
+            self.apply_timeout()?;
+            let res = match &mut self.inner {
+                DeadlineStreamKind::Plain(s) => s.read(buf),
+                DeadlineStreamKind::Tls(s) => s.read(buf),
+            };
+            match res {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 other => return other,
             }
@@ -45,8 +74,12 @@ impl Read for DeadlineStream {
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
-            match self.inner.write(buf) {
+            self.apply_timeout()?;
+            let res = match &mut self.inner {
+                DeadlineStreamKind::Plain(s) => s.write(buf),
+                DeadlineStreamKind::Tls(s) => s.write(buf),
+            };
+            match res {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 other => return other,
             }
@@ -54,8 +87,12 @@ impl Write for DeadlineStream {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
-            match self.inner.flush() {
+            self.apply_timeout()?;
+            let res = match &mut self.inner {
+                DeadlineStreamKind::Plain(s) => s.flush(),
+                DeadlineStreamKind::Tls(s) => s.flush(),
+            };
+            match res {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 other => return other,
             }
@@ -70,39 +107,56 @@ pub(crate) struct HttpRequest<'a> {
     pub(crate) body: &'a [u8],
 }
 
-pub(crate) fn send_http_once_deadline(
-    ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
-) -> std::result::Result<HttpResponse, (PgError, bool)> {
-    let req = HttpRequest { method, target, headers, body };
-    send_http_once_deadline_for(ep, "S3", &req, deadline, max_body)
-}
-
+/// Send one HTTP/1.1 or HTTPS/1.1 request to `ep` under a single shared `deadline`.
+/// HTTPS always enforces full CA and hostname verification (`verify_hostname=true, verify_ca=true`)
+/// and treats TLS/certificate/config errors as non-retryable.
 pub(crate) fn send_http_once_deadline_for(
-    ep: &ParsedEndpoint, service: &'static str, req: &HttpRequest<'_>, deadline: Instant, max_body: usize,
+    ep: &ParsedEndpoint,
+    service: &'static str,
+    root_cert: Option<&Path>,
+    req: &HttpRequest<'_>,
+    deadline: Instant,
+    max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let HttpRequest { method, target, headers, body } = *req;
-    let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
-        .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
-    let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);
-    for addr in addrs {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err((PgError::io(&format!("connect {service}"), &std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} deadline exceeded"))), !saw_non_retryable));
+    let stream_kind = if ep.is_tls {
+        let addrs_res = resolve_with_deadline(&ep.host, ep.port, deadline);
+        if let Err(e) = addrs_res {
+            return Err(io_err(&format!("resolve {service} {}", ep.host), &e));
         }
-        match TcpStream::connect_timeout(&addr, deadline - now) {
-            Ok(s) => { stream = Some(s); break; }
-            Err(e) => {
-                if !is_retryable_io(&e) { saw_non_retryable = true; }
-                last_err = Some(e);
+        let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                let err = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} request deadline exceeded"));
+                (PgError::io(&format!("connect {service}"), &err), true)
+            })?;
+        let tls = connect_tls_tcp(&ep.host, ep.port, rem, root_cert, true, true)
+            .map_err(|e| (e, false))?;
+        DeadlineStreamKind::Tls(Box::new(tls))
+    } else {
+        let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
+            .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
+        let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);
+        for addr in addrs {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err((PgError::io(&format!("connect {service}"), &std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} deadline exceeded"))), !saw_non_retryable));
+            }
+            match TcpStream::connect_timeout(&addr, deadline - now) {
+                Ok(s) => { stream = Some(s); break; }
+                Err(e) => {
+                    if !is_retryable_io(&e) { saw_non_retryable = true; }
+                    last_err = Some(e);
+                }
             }
         }
-    }
-    let stream = stream.ok_or_else(|| {
-        let err = last_err.unwrap_or_else(|| std::io::Error::other("no addr"));
-        let retryable = !saw_non_retryable && is_retryable_io(&err);
-        (PgError::io(&format!("connect {service}"), &err), retryable)
-    })?;
-    let mut stream = DeadlineStream { inner: stream, deadline, service };
+        let tcp = stream.ok_or_else(|| {
+            let err = last_err.unwrap_or_else(|| std::io::Error::other("no addr"));
+            let retryable = !saw_non_retryable && is_retryable_io(&err);
+            (PgError::io(&format!("connect {service}"), &err), retryable)
+        })?;
+        DeadlineStreamKind::Plain(tcp)
+    };
+    let mut stream = DeadlineStream { inner: stream_kind, deadline, service };
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
     if !body.is_empty() || matches!(method, "PUT" | "POST") { req.push_str(&format!("content-length: {}\r\n", body.len())); }

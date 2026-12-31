@@ -42,7 +42,7 @@ impl Problem {
     pub(super) fn meet_computed(&mut self, st: &PlannerState, lp: &LogicalPlan, outer: &Visible, visible: &mut Visible) {
         let mut all_rels = lp.rels.clone();
         collect_all_rels(lp, &mut all_rels);
-        let mut ready: Vec<u32> = lp.rels.to_vec();
+        let mut ready: Vec<u32> = lp.rels.clone();
         let mut extra: Vec<u32> = st
             .computed
             .iter()

@@ -149,6 +149,67 @@ pub struct DomainQualifier {
     pub pos: Option<u32>,
 }
 
+/// One `ALTER TABLE` identity-column option item (`SET GENERATED ...`, `SET <sequence option>`,
+/// or `RESTART [WITH n]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityAlterItem {
+    Always,
+    ByDefault,
+    Increment(String),
+    Start(String),
+    MinValue(String),
+    NoMinValue,
+    MaxValue(String),
+    NoMaxValue,
+    Cache(String),
+    Cycle,
+    NoCycle,
+    Restart(Option<String>),
+}
+
+/// Typed payload of an `ALTER TABLE` subcommand rewritten to a placeholder token whose exact
+/// [`sqlparser::tokenizer::Span`] keys this entry (preventing collisions with user SQL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlterOpMarker {
+    SetExpression,
+    DropExpression { missing_ok: bool },
+    DropIdentity { missing_ok: bool },
+    /// Raw signed numeric token text (e.g. `"-1"`, `"100"`).
+    SetStatistics(String),
+    /// Lowercased storage mode (`"plain"`, `"external"`, `"extended"`, `"main"`, `"default"`).
+    SetStorage(String),
+    /// Compression method name (lowercased if unquoted, verbatim if quoted).
+    SetCompression(String),
+    IdentityAlter(Vec<IdentityAlterItem>),
+    ColumnOptions { reset: bool, items: Vec<String> },
+    /// `CLUSTER ON index` (`Some((name, quoted))`) or `SET WITHOUT CLUSTER` (`None`).
+    Cluster(Option<(String, bool)>),
+    /// `[NO] INHERIT parent`.
+    Inherit { inherit: bool, parent: String },
+    /// `OF type` (`Some(type_name)`) or `NOT OF` (`None`).
+    OfType(Option<String>),
+    WithoutOids,
+    /// `ALTER CONSTRAINT name ...`.
+    AlterConstraint {
+        name: String,
+        quoted: bool,
+        deferrable: Option<bool>,
+        initially_deferred: Option<bool>,
+        enforced: Option<bool>,
+        inherit: Option<bool>,
+    },
+    /// `SET ACCESS METHOD { name | DEFAULT }` (`None` for `DEFAULT`).
+    SetAccessMethod(Option<String>),
+    SetTablespace(String),
+}
+
+/// A typed `ALTER TABLE` subcommand payload paired with its synthetic placeholder token span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlterOpEntry {
+    pub span: sqlparser::tokenizer::Span,
+    pub marker: AlterOpMarker,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableLayout {
     /// Columns and constraints in written order, LIKE clauses left out.
@@ -162,6 +223,8 @@ pub struct TableLayout {
     pub foreign: Option<crate::foreign_table::ForeignClause>,
     /// Non-CHECK qualifiers of `CREATE DOMAIN` (in source order).
     pub domain_qualifiers: Vec<DomainQualifier>,
+    /// Typed payloads for `ALTER TABLE` subcommands that `sqlparser` cannot represent directly.
+    pub alter_ops: Vec<AlterOpEntry>,
 }
 
 impl TableLayout {
@@ -173,6 +236,11 @@ impl TableLayout {
     /// Layout of the `i`-th table constraint.
     pub fn constraint(&self, i: usize) -> Option<&TableElement> {
         self.elements.iter().filter(|e| !e.is_column).nth(i)
+    }
+
+    /// Look up the typed `ALTER TABLE` marker attached to the placeholder token at `span`.
+    pub fn alter_op(&self, span: sqlparser::tokenizer::Span) -> Option<&AlterOpMarker> {
+        self.alter_ops.iter().find(|e| e.span == span).map(|e| &e.marker)
     }
 }
 

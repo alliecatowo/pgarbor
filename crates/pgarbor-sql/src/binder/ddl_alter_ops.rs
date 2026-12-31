@@ -19,31 +19,10 @@ use super::col_type::cmd_alter_column;
 use super::objects::{cluster_command, multiple_set_tablespace};
 use super::part::inherit_parent;
 use super::perm::{foreign_keyword, reloption_strings, trigger_selector};
-use super::{
-    not_implemented, syntax_at, without_position, Evolving, ALTER_CONSTRAINT_MARKER,
-    SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER,
-};
+use super::{not_implemented, syntax_at, without_position, Evolving};
 use crate::diag;
 use crate::ir::AlterTableCmd;
-
-/// Decode the item `parser::mark_alter_constraint` wrote.
-fn alter_constraint_cmd(b: &mut Binder, marked: &Ident) -> Result<AlterTableCmd> {
-    let (flags, name) = marked
-        .value
-        .strip_prefix(ALTER_CONSTRAINT_MARKER)
-        .and_then(|rest| rest.split_once(':'))
-        .ok_or_else(|| PgError::internal("malformed ALTER CONSTRAINT marker"))?;
-    let mut flags = flags.chars().map(|c| match c {
-        'y' => Some(true),
-        'n' => Some(false),
-        _ => None,
-    });
-    let mut next = || flags.next().flatten();
-    let (deferrable, initially_deferred, enforced, inherit, quoted) = (next(), next(), next(), next(), next());
-    let written = Ident { value: name.to_string(), quote_style: (quoted == Some(true)).then_some('"'), span: marked.span };
-    Ok(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced, inherit })
-}
-
+use crate::table_layout::AlterOpMarker;
 
 fn replica_setting(
     b: &mut Binder,
@@ -74,7 +53,6 @@ fn replica_setting(
     })
 }
 
-
 fn bind_add_constraint(
     b: &mut Binder,
     ev: &Evolving,
@@ -82,34 +60,34 @@ fn bind_add_constraint(
     not_valid: bool,
     out: &mut Vec<AlterTableCmd>,
 ) -> Result<()> {
-            // PG `transformTableConstraint`: a foreign table has no index constraints nor foreign keys.
-            let foreign = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.kind == RelKind::ForeignTable);
-            let kind = match constraint {
-                sqlparser::ast::TableConstraint::PrimaryKey(_) | sqlparser::ast::TableConstraint::PrimaryKeyUsingIndex(_) => {
-                    Some("primary key")
-                }
-                sqlparser::ast::TableConstraint::Unique(_) | sqlparser::ast::TableConstraint::UniqueUsingIndex(_) => {
-                    Some("unique")
-                }
-                _ => None,
-            };
-            if let (true, Some(kind)) = (foreign, kind) {
-                let pos = ev.added.as_ref().and_then(|e| e.clauses.first()).map(|c| c.body_pos);
-                let message = format!("{kind} constraints are not supported on foreign tables");
-                return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message), pos));
-            }
-            let tctx = ev.constraint_ctx(None);
-            let check = matches!(constraint, sqlparser::ast::TableConstraint::Check(_));
-            let bound = bind_table_constraint(b, constraint, &tctx);
-            let mut spec = bound.map_err(|e| if check { without_position(e) } else { e })?;
-            place_constraint_clause(&mut spec, ev.added.as_ref().and_then(|e| e.clauses.first()));
-            let written_not_valid =
-                ev.added.as_ref().and_then(|e| e.clauses.first()).is_some_and(|c| c.attrs.not_valid);
-            if not_valid || written_not_valid {
-                spec.not_valid = true;
-            }
-            out.push(AlterTableCmd::AddConstraint(spec));
-            Ok(())
+    // PG `transformTableConstraint`: a foreign table has no index constraints nor foreign keys.
+    let foreign = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.kind == RelKind::ForeignTable);
+    let kind = match constraint {
+        sqlparser::ast::TableConstraint::PrimaryKey(_) | sqlparser::ast::TableConstraint::PrimaryKeyUsingIndex(_) => {
+            Some("primary key")
+        }
+        sqlparser::ast::TableConstraint::Unique(_) | sqlparser::ast::TableConstraint::UniqueUsingIndex(_) => {
+            Some("unique")
+        }
+        _ => None,
+    };
+    if let (true, Some(kind)) = (foreign, kind) {
+        let pos = ev.added.as_ref().and_then(|e| e.clauses.first()).map(|c| c.body_pos);
+        let message = format!("{kind} constraints are not supported on foreign tables");
+        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message), pos));
+    }
+    let tctx = ev.constraint_ctx(None);
+    let check = matches!(constraint, sqlparser::ast::TableConstraint::Check(_));
+    let bound = bind_table_constraint(b, constraint, &tctx);
+    let mut spec = bound.map_err(|e| if check { without_position(e) } else { e })?;
+    place_constraint_clause(&mut spec, ev.added.as_ref().and_then(|e| e.clauses.first()));
+    let written_not_valid =
+        ev.added.as_ref().and_then(|e| e.clauses.first()).is_some_and(|c| c.attrs.not_valid);
+    if not_valid || written_not_valid {
+        spec.not_valid = true;
+    }
+    out.push(AlterTableCmd::AddConstraint(spec));
+    Ok(())
 }
 
 fn bind_validate_op(
@@ -118,61 +96,67 @@ fn bind_validate_op(
     name: &Ident,
     out: &mut Vec<AlterTableCmd>,
 ) -> Result<()> {
-    if name.value.starts_with(ALTER_CONSTRAINT_MARKER) {
-            out.push(alter_constraint_cmd(b, name)?);
+    let marker = b.table_layout.as_ref().and_then(|l| l.alter_op(name.span)).cloned();
+    match marker {
+        Some(AlterOpMarker::AlterConstraint { name: cname, quoted, deferrable, initially_deferred, enforced, inherit }) => {
+            let written = Ident { value: cname, quote_style: quoted.then_some('"'), span: name.span };
+            out.push(AlterTableCmd::AlterConstraint { name: b.ident(&written), deferrable, initially_deferred, enforced, inherit });
             Ok(())
-    } else if name.value.starts_with(SET_ACCESS_METHOD_MARKER) {
+        }
+        Some(AlterOpMarker::SetAccessMethod(method)) => {
             if out.iter().any(|c| matches!(c, AlterTableCmd::SetAccessMethod(_))) {
                 return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot have multiple SET ACCESS METHOD subcommands"));
             }
-            let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
-            out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
+            out.push(AlterTableCmd::SetAccessMethod(method));
             Ok(())
-    } else if name.value.starts_with(SET_TABLESPACE_MARKER) {
+        }
+        Some(AlterOpMarker::SetTablespace(ts)) => {
             if out.iter().any(|c| matches!(c, AlterTableCmd::SetTablespace(_))) {
                 return Err(multiple_set_tablespace());
             }
-            out.push(AlterTableCmd::SetTablespace(name.value[SET_TABLESPACE_MARKER.len()..].to_string()));
+            out.push(AlterTableCmd::SetTablespace(ts));
             Ok(())
-    } else if name.value.starts_with(crate::parser::CLUSTER_MARKER) {
-            let mut written = name.value[crate::parser::CLUSTER_MARKER.len()..].chars();
-            let quoted = written.next();
-            let index = quoted.map(|q| Ident { value: written.as_str().to_string(), quote_style: (q == 'q').then_some('"'), span: name.span });
+        }
+        Some(AlterOpMarker::Cluster(index)) => {
+            let index = index.map(|(value, quoted)| Ident { value, quote_style: quoted.then_some('"'), span: name.span });
             out.push(cluster_command(b, ev.oid, &ev.rel_name, index.as_ref())?);
             Ok(())
-    } else if name.value.starts_with(crate::parser::INHERIT_MARKER) {
-            let mut written = name.value[crate::parser::INHERIT_MARKER.len()..].chars();
-            let inherit = written.next() == Some('i');
+        }
+        Some(AlterOpMarker::Inherit { inherit, parent }) => {
             let parent = Parser::new(&PostgreSqlDialect {})
-                .try_with_sql(written.as_str())
+                .try_with_sql(&parent)
                 .and_then(|mut p| p.parse_object_name(false))
                 .map_err(|_| PgError::internal("could not parse the parent table name"))?;
             out.push(AlterTableCmd::Inherit { parent: inherit_parent(b, &parent)?, inherit });
             Ok(())
-    } else if name.value.starts_with(crate::parser::OF_TYPE_MARKER) {
-            let written = &name.value[crate::parser::OF_TYPE_MARKER.len()..];
-            let of = if written.is_empty() {
-                None
-            } else {
-                let ty = Parser::new(&PostgreSqlDialect {})
-                    .try_with_sql(written)
-                    .and_then(|mut p| p.parse_object_name(false))
-                    .map_err(|_| PgError::internal("could not parse the type name"))?;
-                let found = super::super::ddl_like::open_of_type(b, &ty, 1).map_err(|mut e| {
-                    e.position = None;
-                    e
-                })?;
-                Some(found.0)
+        }
+        Some(AlterOpMarker::OfType(written)) => {
+            let of = match written {
+                None => None,
+                Some(written) => {
+                    let ty = Parser::new(&PostgreSqlDialect {})
+                        .try_with_sql(&written)
+                        .and_then(|mut p| p.parse_object_name(false))
+                        .map_err(|_| PgError::internal("could not parse the type name"))?;
+                    let found = super::super::ddl_like::open_of_type(b, &ty, 1).map_err(|mut e| {
+                        e.position = None;
+                        e
+                    })?;
+                    Some(found.0)
+                }
             };
             out.push(AlterTableCmd::OfType(of));
             Ok(())
-    } else if name.value == crate::parser::WITHOUT_OIDS_MARKER {
-        // Tables have no OIDs any more: there is nothing to remove.
-        Ok(())
-    } else {
+        }
+        Some(AlterOpMarker::WithoutOids) => {
+            // Tables have no OIDs any more: there is nothing to remove.
+            Ok(())
+        }
+        _ => {
             let cname = b.ident(name);
             out.push(AlterTableCmd::ValidateConstraint { name: cname });
             Ok(())
+        }
     }
 }
 

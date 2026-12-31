@@ -109,7 +109,7 @@ fn leaf_find_cell_direct_from<'a>(
     mut lo_key: Option<&'a [u8]>,
     key: &[u8],
 ) -> Result<Option<(usize, LeafSpan)>> {
-    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    let payload_fits_u32 = u32::try_from(payload.len()).is_ok();
     let mut hi_key: Option<&'a [u8]> = None;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -264,7 +264,7 @@ pub(crate) fn leaf_spans_into(id: PageId, payload: &[u8], spans: &mut Vec<LeafSp
     if payload.len() < slots_end {
         return Err(error::invalid_page(id, "truncated leaf header"));
     }
-    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    let payload_fits_u32 = u32::try_from(payload.len()).is_ok();
     spans.reserve(nkeys);
     let slot_bytes = &payload[LEAF_HEADER_LEN..slots_end];
     let mut prev: Option<&[u8]> = None;
@@ -526,7 +526,7 @@ fn internal_spans_into(
     if payload.len() < slots_end {
         return Err(error::invalid_page(id, "truncated internal header"));
     }
-    let payload_fits_u32 = payload.len() <= u32::MAX as usize;
+    let payload_fits_u32 = u32::try_from(payload.len()).is_ok();
     spans.reserve(nkeys);
     let slot_bytes = &payload[INTERNAL_HEADER_LEN..slots_end];
     let mut prev: Option<&[u8]> = None;

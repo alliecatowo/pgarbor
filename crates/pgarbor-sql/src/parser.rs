@@ -472,26 +472,8 @@ pub use self::rewrite_tablesample_conflict::{
     CONFLICT_NO_TARGET_MARKER,
 };
 pub use self::rewrite_conflict_expr::{CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
-pub use self::rewrite_alter::{
-    SET_EXPRESSION_MARKER,
-    DROP_EXPRESSION_MARKER,
-    DROP_EXPRESSION_IF_EXISTS_MARKER,
-    DROP_IDENTITY_MARKER,
-    DROP_IDENTITY_IF_EXISTS_MARKER,
-    SET_STATISTICS_MARKER,
-    SET_STORAGE_MARKER,
-    SET_COMPRESSION_MARKER,
-    IDENTITY_ALTER_MARKER,
-    IDENTITY_OPTION_PREFIX,
-    SET_COLUMN_OPTIONS_MARKER,
-    RESET_COLUMN_OPTIONS_MARKER,
-    CLUSTER_MARKER,
-    INHERIT_MARKER,
-    OF_TYPE_MARKER,
-    WITHOUT_OIDS_MARKER,
-};
 pub use self::rewrite_markers::{CURRENT_OF_MARKER, CTE_SEARCH_CYCLE_MARKER};
-pub use self::rewrite_constraints_expr::{ALTER_CONSTRAINT_MARKER, TABLE_NOT_NULL_MARKER, SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER};
+pub use self::rewrite_constraints_expr::TABLE_NOT_NULL_MARKER;
 
 pub(crate) use self::rewrite_stage::{stage_statement, Staged};
 pub(crate) use self::rewrite_ddl_fn::{pct_type_refs};

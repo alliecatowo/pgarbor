@@ -27,22 +27,22 @@ use sqlparser::ast::{AlterTableOperation, DataType, Ident, ObjectName};
     #[test]
     fn relkind_permissions_follow_atsimplepermissions() {
         let logged = AlterTableOperation::SetLogged;
-        assert_eq!(disallowed_action(RelKind::Table, &logged), None);
+        assert_eq!(disallowed_action(None, RelKind::Table, &logged), None);
         assert_eq!(
-            disallowed_action(RelKind::Sequence, &logged),
+            disallowed_action(None, RelKind::Sequence, &logged),
             Some("SET LOGGED")
         );
         assert_eq!(
-            disallowed_action(RelKind::View, &logged),
+            disallowed_action(None, RelKind::View, &logged),
             Some("SET LOGGED")
         );
         let rename_col = AlterTableOperation::RenameColumn {
             old_column_name: Ident::new("a"),
             new_column_name: Ident::new("b"),
         };
-        assert_eq!(disallowed_action(RelKind::View, &rename_col), None);
+        assert_eq!(disallowed_action(None, RelKind::View, &rename_col), None);
         assert_eq!(
-            disallowed_action(RelKind::Index, &rename_col),
+            disallowed_action(None, RelKind::Index, &rename_col),
             Some("RENAME COLUMN")
         );
     }

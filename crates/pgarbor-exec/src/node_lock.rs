@@ -76,7 +76,7 @@ pub(crate) fn lock_target_tables(ex: &mut Executor, targets: &[LockTarget]) -> R
         }
         if !locked? {
             let snapshot = ex.cx.se.env.snapshot();
-            let name = snapshot.relation(table).map(|r| r.name.to_string()).unwrap_or_default();
+            let name = snapshot.relation(table).map(|r| r.name.clone()).unwrap_or_default();
             return Err(crate::error::relation_lock_not_available(&name));
         }
         ex.rt.target_locks.push((table, LockMode::RowShare));

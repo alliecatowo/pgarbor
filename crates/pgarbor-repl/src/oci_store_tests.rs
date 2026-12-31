@@ -153,14 +153,14 @@ fn empty_config_digest_matches_oci_spec() {
 fn https_endpoint_auth_validated_and_redacted() {
     let https_store = OciObjectStore::new(OciConfig::new("https://registry.example.com", "pgarbor/db", "latest")).expect("https accepted");
     assert!(https_store.ep.is_tls);
-    assert_eq!(https_store.ep.inner.port, 443);
-    assert_eq!(https_store.ep.inner.host_header, "registry.example.com");
+    assert_eq!(https_store.ep.port, 443);
+    assert_eq!(https_store.ep.host_header, "registry.example.com");
 
     let https_v6 = parse_oci_endpoint("https://[::1]:8443/prefix").expect("https ipv6");
     assert!(https_v6.is_tls);
-    assert_eq!(https_v6.inner.port, 8443);
-    assert_eq!(https_v6.inner.host_header, "[::1]:8443");
-    assert_eq!(https_v6.inner.base_path, "/prefix");
+    assert_eq!(https_v6.port, 8443);
+    assert_eq!(https_v6.host_header, "[::1]:8443");
+    assert_eq!(https_v6.base_path, "/prefix");
 
     let mut cfg = OciConfig::new("http://127.0.0.1:5000", "pgarbor/db", "v1.0");
     cfg.auth = Some(OciAuth::Bearer { token: "SUPERSECRET_TOKEN".into() });

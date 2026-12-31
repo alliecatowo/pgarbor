@@ -212,9 +212,9 @@ pub(super) fn is_alias_prone_type(name: &str) -> bool {
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
 /// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
 /// only when it parses, otherwise the original error is returned.
-pub(super) fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
-    let err = match parse_ast_tokens(toks, src) {
-        Ok(stmt) => return Ok(stmt),
+pub(super) fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>)> {
+    let err = match parse_ast_tokens_with_alter(toks, src) {
+        Ok(parsed) => return Ok(parsed),
         Err(err) => err,
     };
     let typed = typed_literal_as_cast(toks, |_| true);
@@ -222,7 +222,7 @@ pub(super) fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result
     let Some(rewritten) = nested.or(typed) else {
         return Err(err);
     };
-    parse_ast_tokens(&rewritten, src).or(Err(err))
+    parse_ast_tokens_with_alter(&rewritten, src).or(Err(err))
 }
 
 /// Sig index just past the type that follows the `::` at sig index `colons` (gram.y `Typename`: a possibly
@@ -440,6 +440,10 @@ pub(super) fn rewrite_expr_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Re
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+    parse_ast_tokens_with_alter(toks, src).map(|(stmt, _)| stmt)
+}
+
+pub(super) fn parse_ast_tokens_with_alter(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>)> {
     if let Some(at) = ctas_as_after_element_list(toks) {
         // The element form is read first, so its own errors come before the `AS` that cannot follow it.
         let mut head = toks[..at].to_vec();
@@ -534,15 +538,15 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = strip_merge_target_star(toks);
     let toks = parenthesize_merge_join(toks);
     reject_truncate_identity_tail(&toks, src)?;
-    let toks = mark_expression_alters(&toks, src)?;
+    let (toks, mut alter_ops) = mark_expression_alters(&toks, src)?;
     let toks = mark_where_current_of(&toks, src)?;
     let toks = mark_using_alias(toks, src)?;
     let toks = mark_cte_search_cycle(toks, src);
-    let toks = mark_alter_constraint(toks, src)?;
+    let toks = mark_alter_constraint(toks, src, &mut alter_ops)?;
     let toks = crate::parser_hier::strip_alter_table_descendants(toks);
     let toks = column_not_null_no_inherit(toks);
     let toks = mark_table_not_null(toks);
-    let toks = mark_set_access_method(toks, src)?;
+    let toks = mark_set_access_method(toks, src, &mut alter_ops)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = mark_empty_select_list(toks);
     let (toks, unique_nulls) = mark_column_unique_nulls(&toks);
@@ -583,7 +587,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     }
     restore_virtual_generated(&mut stmt, &virtual_flags)?;
     restore_column_unique_nulls(&mut stmt, &unique_nulls)?;
-    Ok(stmt)
+    Ok((stmt, alter_ops))
 }
 
 /// Whether `toks` parse as one statement with nothing after it (the statement path's own rule).

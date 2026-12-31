@@ -171,7 +171,7 @@ impl TriggerStats {
             triggers.extend(calls.into_iter().map(|(name, c)| TriggerActual {
                 name,
                 constraint: c.trigger.constraint(snap),
-                table: relation.name.to_string(),
+                table: relation.name.clone(),
                 calls: c.calls,
                 total_ms: c.time.as_secs_f64() * 1000.0,
             }));
