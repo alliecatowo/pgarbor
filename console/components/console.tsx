@@ -31,6 +31,7 @@ import {
   ChevronsUpDown,
   Clock3,
   Download,
+  CloudUpload,
   RotateCcw,
   ChevronRight,
   ChevronDown,
@@ -58,6 +59,7 @@ import { ShareSql } from "./share-sql";
 import Migration, { type Preview } from "./migration";
 import Snapshots, { type Branch } from "./snapshots";
 import Files, { type Opened } from "./files";
+import PlaygroundCopy from "./playground-copy";
 const Editor = dynamic(() => import("./editor"), {
   ssr: false,
   loading: () => <div className="h-[205px] p-4">Loading editor…</div>,
@@ -94,6 +96,7 @@ type Job = {
   restore?: { branch: string; label: string };
   image?: ArrayBuffer;
   upload?: boolean;
+  cloudCopy?: boolean;
   save?: boolean;
   preview?: boolean;
   sql?: string;
@@ -159,6 +162,7 @@ function Workspace({
     (identity && (entry === "open" || entry === "retry")
       ? "Teams"
       : "SQL editor");
+  const [copy, prepareCopy] = useState<ArrayBuffer>();
   const [preview, stage] = useState<ArrayBuffer | null>(null);
   const [template, setTemplate] = useState<Starter | undefined>(
     cloud?.template,
@@ -238,6 +242,10 @@ function Workspace({
             (e) => toast.error(e.message || "Cloud save failed"),
           )
           .finally(() => setSaving(false));
+        return;
+      }
+      if (task.cloudCopy && d.image) {
+        prepareCopy(d.image);
         return;
       }
       if (task.save) {
@@ -403,6 +411,14 @@ function Workspace({
   const result = results[index];
   return (
     <div className="shell">
+      {demo && copy && (
+        <PlaygroundCopy
+          image={copy}
+          name={filename ? "Playground" : (template?.name ?? "Canopy Festival")}
+          branches={branches}
+          close={() => prepareCopy(undefined)}
+        />
+      )}
       <div className="fixed">
         <Toaster position="bottom-right" />
       </div>
@@ -593,6 +609,17 @@ function Workspace({
               </small>
             </div>
             <div className="grow" />
+            {demo && (
+              <Button
+                disabled={branchLocked}
+                aria-label="Save a cloud copy"
+                title="Save a cloud copy"
+                onClick={() => run({ save: true, cloudCopy: true })}
+              >
+                <CloudUpload />
+                <span className="hidden sm:inline">Save online</span>
+              </Button>
+            )}
             {cloud ? (
               <>
                 <Button

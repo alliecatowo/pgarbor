@@ -18,6 +18,17 @@ Choose **Branches → New snapshot** to name the current committed state of the 
 
 Snapshots live inside the database. Download a copy before refreshing the tab.
 
+## Save a cloud copy
+
+Keep this tab open. **Save online** (the cloud icon on mobile) prepares a copy of the committed database in your browser and checks your account. Commit or roll back any open transaction first.
+
+1. Check the file size and branch list. The entire database travels together, including snapshots and historical pages. Editor text and query history stay in the original tab. Only use disposable data.
+2. If prompted, sign in or create an account in the new tab. Return here and choose **Check account again**. Confirm the username and destination before uploading.
+3. With an empty account, choose **Upload new project**. With an existing project, choose **Upload private preview** to create a separate 24-hour copy using one of two preview slots. Preview names starting with `pr-` are reserved for pull requests.
+4. Wait for **Cloud copy verified**. The browser downloads the saved file and checks that the bytes match. Use **Open Projects** to continue from the saved copy. For a preview, choose **Database previews** and look for the uploaded backup.
+
+Further changes here stay local. If verification fails, check [Projects](/console) before retrying. For files over 1 MiB or a full account, [download a local copy](#take-the-database-offline).
+
 ## Explore your own data
 
 Choose a table in **Examples** to load a query, or paste the SQL below. **Run SQL** runs the whole editor. Cmd/Ctrl + Enter runs the highlighted text, or everything when nothing is selected. **Activity** lets you reopen an earlier query. Check the active branch before running it.
