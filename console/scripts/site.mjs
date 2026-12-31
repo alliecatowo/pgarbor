@@ -5,6 +5,16 @@ import { chromium, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 const base = new URL(process.argv[2] || "http://127.0.0.1:8149");
 const docs = JSON.parse(readFileSync("docs.json", "utf8"));
+function checkGuide(href) {
+  const [url, anchor] = href.split("#");
+  const guide = docs.find((d) => d.path === url || d.path === url + "/");
+  expect(guide?.title, href).toBeTruthy();
+  if (anchor)
+    expect(
+      guide.headings.some((h) => h.id === anchor),
+      href,
+    ).toBe(true);
+}
 const release = JSON.parse(
   readFileSync("app/(site)/install/release.json", "utf8"),
 );
@@ -61,6 +71,8 @@ try {
       "use-cases",
       "integrations",
       "trust",
+      "trust/data",
+      "trust/deletion",
       "status",
       "support",
       "changelog",
@@ -71,14 +83,28 @@ try {
       for (const href of await page
         .locator('main a[href^="/docs/"]')
         .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
-        const [url, anchor] = href.split("#");
-        const guide = docs.find((d) => d.path === url || d.path === url + "/");
-        expect(guide?.title, href).toBeTruthy();
-        if (anchor)
-          expect(
-            guide.headings.some((h) => h.id === anchor),
-            href,
-          ).toBe(true);
+        checkGuide(href);
+      }
+      if (path.startsWith("trust/")) {
+        const panel = page.locator(".choice-panel");
+        const titles =
+          path === "trust/data"
+            ? ["Terminal", "Browser tab", "Vercel"]
+            : [
+                "Delete cloud copy",
+                "Delete account permanently",
+                "Delete work profile",
+              ];
+        await expect(panel.getByRole("button")).toHaveCount(titles.length);
+        for (const [index, title] of titles.entries()) {
+          await panel.getByRole("button").nth(index).click();
+          await expect(panel.locator("strong")).toContainText(title);
+          await layout();
+          const href = await panel.getByRole("link").getAttribute("href");
+          if (href.startsWith("#"))
+            await expect(page.locator(href)).toBeVisible();
+          else checkGuide(href);
+        }
       }
       if (["cloud", "previews", "teams"].includes(path)) {
         const panel = page.locator(".choice-panel");
