@@ -249,7 +249,7 @@ pub(super) fn plan_degenerate_group(st: &mut PlannerState, lp: &LogicalPlan, a: 
     if nrows == 1 {
         return Ok(make_one(st));
     }
-    let children: Vec<PlanNode> = (0..nrows).map(|_| make_one(st)).collect();
+    let children: Vec<PlanNode> = std::iter::repeat_with(|| make_one(st)).take(nrows).collect();
     let ests: Vec<Estimate> = vec![single_est; nrows];
     let mut node = st.new_node(
         NodeKind::Append(AppendNode { children, ..AppendNode::default() }),

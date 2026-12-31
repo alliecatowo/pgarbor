@@ -115,7 +115,7 @@ impl Parser {
             }
             let empty = items.is_empty();
             let after_bol = matches!(items.last(), Some(Node::Assert(AssertKind::Bol)));
-            if let Some(n) = self.parse_piece(in_group, look, empty, after_bol)? {
+            if let Some(n) = self.parse_piece(look, empty, after_bol)? {
                 items.push(n);
             }
         }
@@ -167,8 +167,7 @@ impl Parser {
     }
 
     /// One atom or constraint, with its quantifier. `Ok(None)` for a comment group.
-    fn parse_piece(&mut self, in_group: bool, look: bool, items_empty: bool, after_bol: bool) -> PResult<Option<Node>> {
-        let _ = in_group;
+    fn parse_piece(&mut self, look: bool, items_empty: bool, after_bol: bool) -> PResult<Option<Node>> {
         let ch = self.c[self.i];
         self.i += 1;
         let atom: Node;

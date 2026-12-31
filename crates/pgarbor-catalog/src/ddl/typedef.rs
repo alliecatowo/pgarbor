@@ -630,7 +630,9 @@ impl<'a> CatalogTxn<'a> {
 
 #[path = "typedef_domain.rs"]
 mod typedef_domain;
-pub use self::typedef_domain::{DomainCheck, domain_check_locks};
+#[path = "typedef_alter.rs"]
+mod typedef_alter;
+pub use self::typedef_alter::{DomainCheck, domain_check_locks};
 
 #[cfg(test)]
 #[path = "typedef_tests.rs"]

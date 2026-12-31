@@ -69,7 +69,8 @@ impl Reader<'_> {
     }
 
     fn list<T>(&mut self, item: impl Fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
-        (0..self.u32()?).map(|_| item(self)).collect()
+        let count = self.u32()? as usize;
+        std::iter::repeat_with(|| item(self)).take(count).collect()
     }
 }
 

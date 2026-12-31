@@ -370,7 +370,7 @@ impl<'a> CatalogTxn<'a> {
         // PG makes the triggers on the referenced table, then the rows for its partitions, then the
         // triggers on the referencing table.
         let count = con.trigger_count();
-        con.triggers = (0..count / 2).map(|_| self.new_oid()).collect::<Result<_>>()?;
+        con.triggers = std::iter::repeat_with(|| self.new_oid()).take(count / 2).collect::<Result<_>>()?;
         self.put(CatalogObject::Constraint(con.clone()))?;
         self.record_created(ObjectAddress::constraint(oid));
         if !creating && validated {

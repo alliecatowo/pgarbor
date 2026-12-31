@@ -31,7 +31,7 @@ pub fn or3(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 /// Three-valued NOT.
 pub fn not3(a: Option<bool>) -> Option<bool> {
-    a.map(|v| !v)
+    Some(!a?)
 }
 
 /// AND over many operands (empty = TRUE), short-circuit semantics are the evaluator's business.

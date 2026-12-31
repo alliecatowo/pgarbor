@@ -63,7 +63,10 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
 
 /// Canonical lowercase hyphenated form.
 pub fn format_uuid(u: &[u8; 16]) -> String {
-    let h: String = u.iter().map(|b| format!("{b:02x}")).collect();
+    let mut h = String::with_capacity(32);
+    for b in u {
+        let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{b:02x}"));
+    }
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 

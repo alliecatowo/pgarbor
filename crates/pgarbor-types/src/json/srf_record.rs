@@ -143,7 +143,10 @@ fn expected_json_array(colname: Option<&str>) -> PgError {
 
 /// An element where a sub-array should be, after `sizes` elements of each enclosing array.
 fn expected_sub_array(colname: Option<&str>, sizes: &[usize]) -> PgError {
-    let indices: String = sizes.iter().map(|n| format!("[{n}]")).collect();
+    let mut indices = String::new();
+    for n in sizes {
+        let _ = std::fmt::Write::write_fmt(&mut indices, format_args!("[{n}]"));
+    }
     let hint = match colname {
         Some(c) => format!("See the array element {indices} of key \"{c}\"."),
         None => format!("See the array element {indices}."),

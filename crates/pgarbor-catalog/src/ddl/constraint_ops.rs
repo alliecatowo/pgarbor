@@ -493,7 +493,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// OIDs for the triggers of the new constraint `con`.
     pub(crate) fn trigger_oids(&mut self, con: &Constraint) -> Result<Vec<Oid>> {
-        (0..con.trigger_count()).map(|_| self.new_oid()).collect()
+        std::iter::repeat_with(|| self.new_oid()).take(con.trigger_count()).collect()
     }
 
     /// Find the UNIQUE/PRIMARY index of `ref_table` whose key column set equals `ref_attnums` (any

@@ -52,7 +52,7 @@ pub(crate) struct Path {
 
 impl std::fmt::Debug for Path {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Path").field("disabled", &self.disabled).field("cost", &self.cost).field("rows", &self.rows).field("order", &self.order).finish()
+        f.debug_struct("Path").field("disabled", &self.disabled).field("cost", &self.cost).field("rows", &self.rows).field("order", &self.order).finish_non_exhaustive()
     }
 }
 

@@ -50,7 +50,7 @@ pub(crate) struct Side {
 
 impl std::fmt::Debug for Side {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Side").field("parts", &self.parts.len()).finish()
+        f.debug_struct("Side").field("parts", &self.parts.len()).finish_non_exhaustive()
     }
 }
 

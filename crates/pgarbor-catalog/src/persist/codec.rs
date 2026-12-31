@@ -62,10 +62,11 @@ pub fn encode_pb1_version<T: Serialize>(v: &T, versions: Option<&ObjectVersions>
 }
 
 fn corrupt_row(key: &[u8], err: impl std::fmt::Display) -> PgError {
-    PgError::corruption(format!(
-        "corrupt catalog row {}: {err}",
-        key.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    ))
+    let mut hex = String::with_capacity(key.len() * 2);
+    for b in key {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+    }
+    PgError::corruption(format!("corrupt catalog row {hex}: {err}"))
 }
 
 fn decode_payload<T: DeserializeOwned>(key: &[u8], payload: RowPayload<'_>) -> Result<T> {

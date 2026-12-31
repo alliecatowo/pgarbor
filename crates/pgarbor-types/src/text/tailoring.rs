@@ -121,7 +121,7 @@ impl Tailoring {
                     stand_in.extend([LAST_PRIMARY, LAST_PRIMARY, rank]);
                 }
                 stand_in.push(JOINER);
-                stand_in.extend((0..s).map(|_| LAST_MARK));
+                stand_in.extend(std::iter::repeat_n(LAST_MARK, s as usize));
                 stand_in.push(JOINER);
                 let mut tertiary = if p + s == 0 { own.clone() } else { common.clone() };
                 if let Some(rank) = u8::try_from(t).ok().filter(|t| *t > 0) {

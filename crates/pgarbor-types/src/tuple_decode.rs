@@ -18,7 +18,7 @@ fn read_points(r: &mut Reader<'_>) -> Result<Vec<Point>> {
     if n == 0 || n > r.remaining() / 16 {
         return Err(bad("invalid point count"));
     }
-    (0..n).map(|_| read_point(r)).collect()
+    std::iter::repeat_with(|| read_point(r)).take(n).collect()
 }
 
 #[inline(never)]

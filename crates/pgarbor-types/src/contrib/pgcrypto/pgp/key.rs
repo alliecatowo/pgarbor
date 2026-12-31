@@ -228,7 +228,7 @@ impl Key {
             ELGAMAL => 3,
             _ => return Err(Fault::UnknownPublicAlgorithm.into()),
         };
-        let public = (0..count).map(|_| Mpi::read(r)).collect::<Result<Vec<_>, _>>()?;
+        let public = std::iter::repeat_with(|| Mpi::read(r)).take(count).collect::<Result<Vec<_>, _>>()?;
         let mut hashed = vec![version];
         hashed.extend_from_slice(&time);
         hashed.push(algorithm);
@@ -268,7 +268,7 @@ impl Key {
             RSA | RSA_ENCRYPT | RSA_SIGN => 4,
             _ => 1,
         };
-        key.secret = (0..count).map(|_| Mpi::read(&mut r)).collect::<Result<Vec<_>, _>>()?;
+        key.secret = std::iter::repeat_with(|| Mpi::read(&mut r)).take(count).collect::<Result<Vec<_>, _>>()?;
         let written = SecretBytes(key.secret.iter().flat_map(Mpi::written).collect());
         let good = if hide == 254 {
             r.fixed::<20>()?.as_slice() == Sha1::digest(&written.0).as_slice()
@@ -488,7 +488,11 @@ pub(super) fn key_id(data: &[u8]) -> Result<String, Error> {
         if id == [0; 8] {
             "ANYKEY".to_string()
         } else {
-            id.iter().map(|b| format!("{b:02X}")).collect()
+            let mut hex = String::with_capacity(id.len() * 2);
+            for b in id {
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02X}"));
+            }
+            hex
         }
     } else if symmetric {
         "SYMKEY".to_string()
