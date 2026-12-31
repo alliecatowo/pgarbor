@@ -71,6 +71,9 @@ export default function Overview() {
               project. You can share a review, run SQL over HTTPS and download
               the database to continue locally.
             </p>
+            <p>
+              <Link href="/architecture/">Run the branch experiment →</Link>
+            </p>
             <Link href="/features/">Compare the tools →</Link>
           </div>
         </section>

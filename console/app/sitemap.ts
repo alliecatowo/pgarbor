@@ -3,6 +3,7 @@ export default function sitemap() {
   return [
     "/",
     "/what-is-pgarbor/",
+    "/architecture/",
     "/why/",
     "/compare/",
     "/features/",

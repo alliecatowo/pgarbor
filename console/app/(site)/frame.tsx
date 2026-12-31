@@ -47,6 +47,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/why/">Why PGArbor?</Link>
           <Link href="/compare/">Compare databases</Link>
           <Link href="/what-is-pgarbor/">What is PGArbor?</Link>
+          <Link href="/architecture/">Architecture</Link>
           <Link href="/features/">Features</Link>
           <Link href="/cloud/">Cloud</Link>
           <Link href="/previews/">Database previews</Link>

@@ -161,7 +161,17 @@
 .change-pr {
   margin-left: 16px;
 }
-.chapter-copy code {
+.chapter-copy .snippet .code-lang {
+  position: absolute;
+  top: 14px;
+  left: 20px;
+  font-size: 13px;
+  color: #baf4cb;
+}
+.chapter-copy .snippet .hljs-string {
+  color: #a9f6bd;
+}
+.chapter-copy :not(pre) > code {
   font-size: 0.9em;
   background: #edf5ef;
   border-radius: 5px;
