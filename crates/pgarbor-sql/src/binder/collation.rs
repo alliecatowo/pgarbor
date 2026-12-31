@@ -337,7 +337,7 @@ impl Assign<'_, '_> {
                         let width = func.columns.len();
                         match self.result_attributes(func.expr.ty.oid, width) {
                             Some(declared) => columns.extend(declared),
-                            None => columns.extend((0..width).map(|_| if width == 1 { result } else { 0 })),
+                            None => columns.extend(std::iter::repeat_with(|| if width == 1 { result } else { 0 }).take(width)),
                         }
                     }
                     columns

@@ -9,7 +9,7 @@ use super::super::*;
 use super::{drain, flag_row, int_row, join, with_executor};
 use crate::context::{ExecContext, NoServices, SessionEnv};
 use crate::memtxn::MemTxn;
-use crate::runtime::Runtime;
+use crate::runtime::{Executor, Runtime};
 
 /// Sort rows into a canonical multiset order for spill vs unspilled parity checks.
 fn sorted_rows(mut rows: Vec<Row>) -> Vec<String> {

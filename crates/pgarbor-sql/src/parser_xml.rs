@@ -23,7 +23,13 @@ const LENGTH_END: char = ':';
 /// Writes the spec fields of a marker call, each prefixed with its byte length because a quoted
 /// name may hold any character.
 pub(crate) fn encode_spec<S: AsRef<str>>(fields: &[S]) -> String {
-    fields.iter().map(|f| format!("{}{LENGTH_END}{}", f.as_ref().len(), f.as_ref())).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(fields.iter().map(|f| f.as_ref().len() + 4).sum());
+    for f in fields {
+        let f = f.as_ref();
+        let _ = write!(out, "{}{LENGTH_END}{f}", f.len());
+    }
+    out
 }
 
 /// Reads [`encode_spec`] back; `None` for text it did not write.

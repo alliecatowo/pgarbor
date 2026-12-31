@@ -354,13 +354,17 @@ impl Summary {
                 0 => Values::None,
                 2 => Values::Bounds((take_value(&mut raw)?, take_value(&mut raw)?)),
                 4 => {
-                    let n = take_u32(&mut raw)?;
-                    Values::Intervals((0..n).map(|_| Ok((take_value(&mut raw)?, take_value(&mut raw)?))).collect::<Result<_>>()?)
+                    let n = usize::try_from(take_u32(&mut raw)?).map_err(|_| corrupt())?;
+                    Values::Intervals(
+                        std::iter::repeat_with(|| Ok((take_value(&mut raw)?, take_value(&mut raw)?)))
+                            .take(n)
+                            .collect::<Result<_>>()?,
+                    )
                 }
                 8 => Values::Filter { hashes: take_u32(&mut raw)?, bits: take_value(&mut raw)? },
                 16 => {
-                    let n = take_u32(&mut raw)?;
-                    Values::Hashes((0..n).map(|_| take_u64(&mut raw)).collect::<Result<_>>()?)
+                    let n = usize::try_from(take_u32(&mut raw)?).map_err(|_| corrupt())?;
+                    Values::Hashes(std::iter::repeat_with(|| take_u64(&mut raw)).take(n).collect::<Result<_>>()?)
                 }
                 _ => return Err(corrupt()),
             };

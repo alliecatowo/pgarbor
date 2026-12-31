@@ -233,7 +233,7 @@ impl HashAggSpill {
         };
         let mem_limit = hash_agg_mem_limit(hash_mem_limit, npartitions);
         let spill = Self {
-            partitions: (0..npartitions).map(|_| None).collect(),
+            partitions: std::iter::repeat_with(|| None).take(npartitions).collect(),
             counts: vec![0; npartitions],
             shift,
             mask,
