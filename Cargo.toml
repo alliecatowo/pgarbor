@@ -361,6 +361,17 @@ float_cmp_const = "deny"
 suspicious_operation_groupings = "deny"
 semicolon_if_nothing_returned = "deny"
 unnested_or_patterns = "deny"
+filter_map_next = "deny"
+iter_filter_is_ok = "deny"
+nonstandard_macro_braces = "deny"
+same_length_and_capacity = "deny"
+transmute_ptr_to_ptr = "deny"
+uninhabited_references = "deny"
+unsafe_derive_deserialize = "deny"
+unwrap_in_result = "deny"
+iter_filter_is_some = "deny"
+iter_on_single_items = "deny"
+manual_ilog2 = "deny"
 
 [profile.dev]
 debug = 0

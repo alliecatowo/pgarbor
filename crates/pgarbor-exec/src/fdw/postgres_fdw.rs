@@ -333,6 +333,7 @@ fn finish_cursor(conn: &mut Conn, cursor: &str, own_txn: bool, rollback: bool) {
 struct OpenScan {
     conn: Conn,
     cursor: String,
+    #[cfg(not(target_arch = "wasm32"))]
     own_txn: bool,
     rows: std::vec::IntoIter<Row>,
     eof: bool,
@@ -361,11 +362,17 @@ pub fn scan(cx: &ExecContext, table: Oid, pushed_where: Option<&str>) -> Result<
 }
 
 impl PgFdwRows {
+    #[cfg(not(target_arch = "wasm32"))]
     fn finish_state(&mut self, next: ScanState, rollback: bool) {
         if let ScanState::Open(s) = std::mem::replace(&mut self.state, next) {
             let OpenScan { mut conn, cursor, own_txn, .. } = *s;
             finish_cursor(&mut conn, &cursor, own_txn, rollback);
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn finish_state(&mut self, next: ScanState, _rollback: bool) {
+        self.state = next;
     }
 
     fn open_cursor(&mut self, cx: &mut ExecContext) -> Result<()> {
@@ -381,7 +388,14 @@ impl PgFdwRows {
             finish_cursor(&mut conn, &cursor, own_txn, true);
             return Err(remote_error(&r, &self.info.server_name));
         }
-        self.state = ScanState::Open(Box::new(OpenScan { conn, cursor, own_txn, rows: Vec::new().into_iter(), eof: false }));
+        self.state = ScanState::Open(Box::new(OpenScan {
+            conn,
+            cursor,
+            #[cfg(not(target_arch = "wasm32"))]
+            own_txn,
+            rows: Vec::new().into_iter(),
+            eof: false,
+        }));
         Ok(())
     }
 
