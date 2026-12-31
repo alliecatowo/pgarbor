@@ -189,7 +189,22 @@ export async function checkHistory({ page, api, headers }) {
     "cloud_test",
   );
   await editor.press("Escape");
-  await page.getByLabel("Cloud branch").selectOption("review");
+  const branchRequests = [];
+  const logQuery = (r) => {
+    if (r.url().endsWith("/query")) branchRequests.push(r.method());
+  };
+  page.on("request", logQuery);
+  await click("Branch map");
+  await dialog.getByRole("searchbox").fill("review");
+  await expect(dialog.getByText("From main", { exact: true })).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await click("Switch to review");
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("review");
+  await expect(editor).toHaveText("SELECT * FROM cloud_te");
+  page.off("request", logQuery);
+  expect(branchRequests).toEqual([]);
   await expect(
     catalog.getByRole("button", { name: "Columns of cloud_test" }),
   ).toHaveCount(0);

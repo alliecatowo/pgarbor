@@ -160,6 +160,8 @@ For a working session, the owner can grant an accepted teammate **editor** acces
 
 ### Run SQL in the cloud
 
+Open **Branch map** next to the Cloud SQL branch picker to trace parent branches, find named snapshots and identify protected branches. **Switch** keeps the current tab’s SQL draft and clears old results. Check the branch before running the draft. Searching and switching use the loaded branch directory without spending a SQL request.
+
 Choose **Projects → Cloud SQL** and select a saved branch in the header. Each request runs PGArbor in a fresh WebAssembly instance on Cloudflare. Start with the festival template, save a branch and try this query.
 
 ```sql

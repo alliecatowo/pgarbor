@@ -44,6 +44,16 @@ try {
     await button("Save snapshot").click();
     const recover = button("Restore before-prices from preview");
     await expect(recover).toBeEnabled();
+    const map = page.getByRole("region", { name: "Branch tree" });
+    const filter = map.getByRole("searchbox");
+    await filter.fill("BEFORE-PRICES");
+    await expect(map.getByText("before-prices", { exact: true })).toBeVisible();
+    await expect(map.getByText("main", { exact: true })).toBeVisible();
+    await filter.fill("absent-snapshot");
+    await map.getByRole("button", { name: "Clear search" }).click();
+    await map.getByRole("button", { name: "Compare with main" }).click();
+    await expect(page.locator("select[name=branch]")).toHaveValue("main");
+    await page.keyboard.press("Escape");
     await button("New snapshot").click();
     await page.getByLabel("Snapshot name").fill("before-prices");
     await expect(button("Save snapshot")).toBeDisabled();
@@ -208,7 +218,7 @@ try {
     await button("Restore and switch").click();
     await expect(button("recovered")).toBeEnabled();
     await button("Compare").click();
-    await page.locator("select[name=branch]").selectOption("preview");
+    await expect(page.locator("select[name=branch]")).toHaveValue("preview");
     await page.locator("select[name=table]").selectOption("shows");
     await button("Compare rows").click();
     await expect(result.getByText("+ recovered", { exact: true })).toHaveCount(

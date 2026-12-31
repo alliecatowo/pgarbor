@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
+import { BranchMap } from "./branch-map";
 import ResultView, { type Result } from "./result-view";
 import {
   Dialog,
@@ -195,6 +195,17 @@ function Workspace({
   const [history, log] = useState<
     { job: Job; branch: string; ms: string; error?: string }[]
   >([]);
+  const [reference, setReference] = useState("");
+  function compareWith(name?: string) {
+    const parent = branches.find((b) => b.name === active)?.from;
+    setReference(
+      name ??
+        (parent && branches.some((b) => b.name === parent)
+          ? parent
+          : (branches.find((b) => b.name !== active)?.name ?? "")),
+    );
+    open("compare");
+  }
   const [dialog, open] = useState("");
   const [busy, setBusy] = useState(true);
   const [fatal, fail] = useState(false);
@@ -800,7 +811,7 @@ function Workspace({
                     <Button
                       variant="ghost"
                       disabled={branchLocked || !tables.length}
-                      onClick={() => open("compare")}
+                      onClick={() => compareWith()}
                     >
                       <ArrowRightLeft />
                       Compare
@@ -868,35 +879,13 @@ function Workspace({
           )}
           {page === "Branches" && (
             <>
-              <div className="panel">
-                {branches.map((b) => (
-                  <div className="record" key={b.name}>
-                    <GitBranch />
-                    <div className="min-w-0 break-all">
-                      {b.name}
-                      <small>
-                        {b.from
-                          ? "From " + b.from
-                          : filename
-                            ? "From file"
-                            : "Original branch"}
-                      </small>
-                    </div>
-                    <div className="grow" />
-                    {b.name === active ? (
-                      <Badge>Current</Badge>
-                    ) : (
-                      <Button
-                        disabled={branchLocked}
-                        variant="outline"
-                        onClick={() => run({ branch: b.name })}
-                      >
-                        Switch
-                      </Button>
-                    )}
-                  </div>
-                ))}
-              </div>
+              <BranchMap
+                branches={branches}
+                active={active}
+                disabled={branchLocked}
+                choose={(branch) => run({ branch })}
+                compare={tables.length ? compareWith : undefined}
+              />
               <Snapshots
                 branches={branches}
                 active={active}
@@ -1033,7 +1022,7 @@ function Workspace({
             >
               <label>
                 Compare with
-                <select name="branch">
+                <select name="branch" defaultValue={reference}>
                   {branches
                     .filter((b) => b.name !== active)
                     .map((b) => (
