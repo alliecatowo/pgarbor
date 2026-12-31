@@ -130,7 +130,7 @@ fn character(d: &Datum) -> Result<u8> {
 
 fn text(d: &Datum) -> Result<String> {
     match d {
-        Datum::Text(s) => Ok(s.to_string()),
+        Datum::Text(s) => Ok(s.clone()),
         _ => Err(bad_row()),
     }
 }

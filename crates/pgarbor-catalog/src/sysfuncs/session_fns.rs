@@ -248,7 +248,7 @@ fn branch_admin(ctx: &CatalogCallCtx, function: &str, args: &[Datum]) -> Result<
     let mut texts = Vec::with_capacity(args.len());
     for arg in args {
         match arg {
-            Datum::Text(t) => texts.push(t.to_string()),
+            Datum::Text(t) => texts.push(t.clone()),
             Datum::Null => return Ok(Datum::Null),
             _ => return Err(PgError::internal(format!("{function}: argument is not text"))),
         }

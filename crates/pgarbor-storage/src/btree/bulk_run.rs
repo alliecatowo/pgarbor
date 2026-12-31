@@ -422,8 +422,8 @@ pub fn build_from_sorted_run(sink: &mut dyn PageSink, run: &SortedRun) -> Result
     if let SortedRun::Fixed { key_len, val_len, bytes } = run
         && *key_len <= max_key
         && *val_len <= max_inline
-        && *key_len <= u16::MAX as usize
-        && *val_len <= u32::MAX as usize
+        && u16::try_from(*key_len).is_ok()
+        && u32::try_from(*val_len).is_ok()
     {
         let stride = *key_len + *val_len;
         let entry_len = SLOT_LEN + LEAF_CELL_OVERHEAD + stride;
