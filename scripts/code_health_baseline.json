@@ -35,8 +35,8 @@
     },
     "large_functions": {},
     "packaging_version_drift": [],
-    "parser_nul_markers": 56,
-    "parser_rs_loc": 531,
+    "parser_nul_markers": 36,
+    "parser_rs_loc": 521,
     "unchecked_abs_count": 24,
     "unchecked_abs_files": [
       "crates/pgarbor-exec/src/vector_index_hnsw_mem.rs",

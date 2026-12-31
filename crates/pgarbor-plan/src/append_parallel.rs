@@ -64,7 +64,7 @@ pub(super) fn accumulate_parallel_subpath(path: &Rc<Path>, to: &mut Vec<Rc<Path>
 }
 
 /// PG `cost_append` (parallel-aware branch).
-pub(crate) fn parallel_append_cost(
+fn parallel_append_cost(
     st: &PlannerState,
     subpaths: &[Rc<Path>],
     first_partial_path: usize,

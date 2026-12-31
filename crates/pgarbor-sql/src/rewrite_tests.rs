@@ -23,7 +23,9 @@ fn printed_queries_need_no_repair() {
         with_binder(&env, sql, |b| {
             b.storing_definition = true;
             b.bare_outer = bare_outer;
-            let bound = bind_subselect(b, &*stored_query(sql)?, &[])?;
+            let (query, layout) = stored_query(sql)?;
+            b.table_layout = layout;
+            let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = bound.output.iter().map(|c| c.name.clone()).collect();
             Ok((deparse_viewdef(&env, &bound, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?, b.bare_outer))
         })
@@ -160,4 +162,49 @@ fn unmentioned_expression_is_unchanged() -> Result<()> {
     assert!(!mentions("(a > 1)", "b"));
     assert_eq!(common("(a > 1)", &change)?, "(a > 1)");
     Ok(())
+}
+
+#[test]
+fn stored_query_preserves_syntax_markers() {
+    let tables: &[(&str, &[(&str, Oid)])] = &[("t", &[("id", 23), ("v", 23)])];
+    let (env, _) = pgarbor_catalog::testing::with_tables(tables).unwrap();
+    for sql in [
+        "SELECT id FROM t TABLESAMPLE bernoulli (10) REPEATABLE (1)",
+        "SELECT id FROM t GROUP BY DISTINCT id",
+        "SELECT id FROM t ORDER BY id FETCH FIRST (1) ROWS WITH TIES",
+    ] {
+        with_binder(&env, sql, |b| {
+            let (query, layout) = stored_query(sql)?;
+            assert!(layout.is_some(), "expected table_layout for {sql}");
+            b.table_layout = layout;
+            let bound = bind_subselect(b, &query, &[])?;
+            assert_eq!(bound.output.len(), 1, "{sql}");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
+
+#[test]
+fn rule_where_condition_preserves_syntax_markers() {
+    let tables: &[(&str, &[(&str, Oid)])] = &[("t", &[("id", 23), ("v", 23)])];
+    let (env, _) = pgarbor_catalog::testing::with_tables(tables).unwrap();
+    let ctx = BindContext {
+        env: &env,
+        session: BindSession { database: String::new() },
+        io_config: pgarbor_types::IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    for cond in [
+        "EXISTS (SELECT 1 FROM t TABLESAMPLE bernoulli (10) REPEATABLE (1))",
+        "EXISTS (SELECT id FROM t GROUP BY DISTINCT id)",
+        "EXISTS (SELECT id FROM t ORDER BY id FETCH FIRST (1) ROWS WITH TIES)",
+    ] {
+        let rule_sql = format!("CREATE RULE r AS ON INSERT TO t WHERE {cond} DO INSTEAD NOTHING");
+        let raw = parse_one(&rule_sql).unwrap_or_else(|e| panic!("{cond}: {e:?}"));
+        crate::binder::dispatch::bind_statement(&raw, &ctx)
+            .unwrap_or_else(|e| panic!("{cond}: {e:?}"));
+    }
 }

@@ -131,6 +131,7 @@ pub fn bind_qual(ctx: &BindContext, rel: &Relation, event: Option<RuleEvent>, te
     };
     let expr = expr.ok_or_else(|| PgError::new(SqlState::SYNTAX_ERROR, "syntax error in rule WHERE condition"))?;
     let mut b = Binder::new(ctx, &raw.source);
+    b.table_layout = raw.table_layout.clone();
     b.check_as = Some(rel.owner);
     // Unqualified columns in the condition resolve against the rows the event has.
     push_old_new(&mut b, rel, event)?;

@@ -168,7 +168,8 @@ fn reprint(
         b.storing_definition = true;
         b.bare_outer = bare_outer.then_some(false);
         let sql = if rel.view.is_some() {
-            let query = stored_query(&stored.sql)?;
+            let (query, layout) = stored_query(&stored.sql)?;
+            b.table_layout = layout;
             let _casts = names.enter_stored_casts(stored);
             b.keep_virtual_columns = true;
             b.stored_src = Some(std::sync::Arc::new(SourceMap::new(&stored.sql)));
@@ -194,11 +195,12 @@ fn stored_names(env: &CatalogEnv, sql: &str, deps: &[ObjectAddress]) -> CatalogE
     }
 }
 
-/// The query of a stored view definition.
-fn stored_query(sql: &str) -> Result<Box<Query>> {
-    if let Parsed::Ast(stmt) = parse_one(sql)?.parsed
+/// The query and syntax-marker layout of a stored view definition.
+fn stored_query(sql: &str) -> Result<(Box<Query>, Option<crate::table_layout::TableLayout>)> {
+    let raw = parse_one(sql)?;
+    if let Parsed::Ast(stmt) = raw.parsed
         && let Statement::Query(query) = *stmt {
-            return Ok(query);
+            return Ok((query, raw.table_layout));
         }
     Err(PgError::internal("a stored view definition is not a query"))
 }
@@ -514,7 +516,7 @@ pub(crate) fn bind_view_with(
     opts: DeparseOptions,
     io: &IoConfig,
 ) -> Result<String> {
-    let query = stored_query(sql)?;
+    let (query, layout) = stored_query(sql)?;
     let ctx = BindContext {
         env: names,
         session: BindSession { database: String::new() },
@@ -525,6 +527,7 @@ pub(crate) fn bind_view_with(
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
+    b.table_layout = layout;
     // A definition names views and virtual generated columns; reading the view expands them.
     b.storing_definition = true;
     b.stored_src = Some(std::sync::Arc::new(SourceMap::new(sql)));
