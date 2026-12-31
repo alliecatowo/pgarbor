@@ -12,6 +12,12 @@ weight = 18
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
 4. Open **Projects**, sign out and sign back in. Choose a saved branch next to the project name, then select **Open database** or **Cloud SQL**. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
+### Try a starter in Cloud SQL
+
+Pick [Subscriptions, Deployments or Fulfillment](/templates/) and choose **Create free cloud project**. Confirm the name, starter and editor, then choose **Create project**. An existing personal project stays in place. You can always open a separate playground instead.
+
+Cloud SQL opens three drafts. Run the first to read the baseline, then run the second to test a change on `preview`. **Run** discards the change after showing the results. Use **Run & save** once to keep it. The third draft reads `main` for comparison. The database and branches persist when you leave. Save any queries you want to reuse before closing the editor.
+
 The project picker downloads the saved file and reads its branch list locally. It uses no Cloud SQL requests. Opening Cloud SQL uses one request. Returning to Projects resets the picker to `main`. The overview shows the saved file size, remaining daily requests and seven UTC days of account activity. A dash marks days before tracking began. Choose **Usage** for the full report.
 
 **Email links are awaiting sender setup on the public pilot.** On a deployment with email enabled, sign in first, then open **Account security → Email sign-in**. Enter your private mailbox and password. Open the confirmation link in the same browser within ten minutes and confirm the address. For a GitHub account, set a password first.

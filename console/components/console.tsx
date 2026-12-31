@@ -160,7 +160,9 @@ function Workspace({
       ? "Teams"
       : "SQL editor");
   const [preview, stage] = useState<ArrayBuffer | null>(null);
-  const [template, setTemplate] = useState<Starter>();
+  const [template, setTemplate] = useState<Starter | undefined>(
+    cloud?.template,
+  );
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
   const [active, activate] = useState("main");
@@ -169,9 +171,10 @@ function Workspace({
   ]);
   const [schema, setSchema] = useState<string[][]>([]);
   const [text, edit] = useState(
-    cloud
-      ? "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
-      : starter,
+    cloud?.template?.query ??
+      (cloud
+        ? "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
+        : starter),
   );
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);

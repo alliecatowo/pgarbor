@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import type { Starter } from "@/lib/starters";
 import { useState, useMemo } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
@@ -128,6 +129,7 @@ export default function CloudSql({
   name,
   initial,
   initialBranch = "main",
+  template,
   shared,
   preview,
   recovery,
@@ -145,10 +147,11 @@ export default function CloudSql({
   name: string;
   initial: State;
   initialBranch?: string;
+  template?: Starter;
 }) {
   const review = shared?.review;
   const [state, setState] = useState(initial);
-  const workspace = useQueryTabs(initialBranch);
+  const workspace = useQueryTabs(initialBranch, template);
   const { current, update, invalidateOthers } = workspace;
   const { branch, text, sample, status, results, index, error } = current;
   const protectedBranch =
@@ -533,6 +536,12 @@ export default function CloudSql({
                     : "Each run starts from the saved branch. Run discards writes. Run & save applies the full editor in one update."}
                 </p>
               </div>
+              {template && workspace.showGuide && (
+                <p className="px-4 pb-3 text-sm text-emerald-800">
+                  {template.question} Run Query 1 for the baseline, then Query 2
+                  to try “{template.action}” on preview. Query 3 reads main.
+                </p>
+              )}
               <QueryTabs
                 workspace={workspace}
                 busy={busy}

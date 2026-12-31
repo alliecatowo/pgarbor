@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { starters, type Starter } from "@/lib/starters";
 import { startWorker } from "@/lib/browser-engine";
 import { useState, useEffect, useRef } from "react";
 import { createAuthClient } from "better-auth/react";
@@ -56,6 +57,7 @@ type Account = {
   history: Omit<Project, "name">[];
 };
 export type Cloud = {
+  template?: Starter;
   branch?: string;
   name: string;
   image: ArrayBuffer;
@@ -117,7 +119,27 @@ async function project(
     throw Error("Could not access your project. Check your session and retry.");
   return result;
 }
-async function createImage(blank: boolean): Promise<ArrayBuffer> {
+// OAuth redirects return to /console. Carry only a public starter ID in this tab.
+const pendingStarter = "pgarbor:new-project-starter";
+function requestedStarter() {
+  const slug = new URLSearchParams(location.search).get("template");
+  let id = slug;
+  try {
+    const [saved, expires] = (
+      sessionStorage.getItem(pendingStarter) ?? ""
+    ).split(":");
+    sessionStorage.removeItem(pendingStarter);
+    if (!slug && Number(expires) > Date.now()) id = saved;
+  } catch {
+    /* Some browsers disable session storage. */
+  }
+  return starters.find((item) => item.id === id);
+}
+
+async function createImage(
+  blank: boolean,
+  template?: Starter,
+): Promise<ArrayBuffer> {
   const worker = new Worker("/runtime/engine.js", { type: "module" });
   try {
     return await new Promise((resolve, reject) => {
@@ -138,7 +160,12 @@ async function createImage(blank: boolean): Promise<ArrayBuffer> {
           resolve(data.image);
         } else worker.postMessage({ save: true });
       };
-      startWorker(worker, { start: true, blank });
+      startWorker(worker, {
+        start: true,
+        blank,
+        template,
+        fork: template ? "preview" : undefined,
+      });
     });
   } finally {
     worker.terminate();
@@ -149,8 +176,12 @@ export default function FreeWorkspace() {
   const [preview, setPreview] = useState<Preview>();
   const [reviewId, targetReview] = useState("");
   const [shared, setShared] = useState<SharedProject>();
+  const [requested, requestStarter] = useState<Starter>();
   const [cloudSql, setSql] = useState<
-    Awaited<ReturnType<typeof execute>> & { initialBranch?: string }
+    Awaited<ReturnType<typeof execute>> & {
+      initialBranch?: string;
+      template?: Starter;
+    }
   >();
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
@@ -191,6 +222,7 @@ export default function FreeWorkspace() {
           const target = reviewTarget(!!data);
           targetReview(target);
           if (target) register(false);
+          if (!target) requestStarter(requestedStarter());
           setUser(data);
           if (new URLSearchParams(location.search).get("login") === "sso")
             fail(
@@ -315,6 +347,7 @@ export default function FreeWorkspace() {
     account: Account,
     initial?: ArrayBuffer,
     branch = "main",
+    template?: Starter,
   ) {
     if (!account.project)
       throw Error("Project unavailable. Refresh and retry.");
@@ -323,6 +356,7 @@ export default function FreeWorkspace() {
     let current = account;
     const name = account.project.name;
     open({
+      template,
       branch,
       image,
       name,
@@ -363,13 +397,17 @@ export default function FreeWorkspace() {
     setPreview(item);
     setSql(data);
   }
-  async function openCloud(account: Account, branch: string) {
+  async function openCloud(
+    account: Account,
+    branch: string,
+    template?: Starter,
+  ) {
     if (!account.project) throw Error("Project unavailable. Refresh Projects.");
     const data = await execute(account.owner, account.project.revision, branch);
     if (data.error) throw Error(data.error);
     if (!data.branches.includes(branch))
       throw Error("Branch unavailable. Reload Projects.");
-    setSql({ ...data, initialBranch: branch });
+    setSql({ ...data, initialBranch: branch, template });
   }
   async function openShared(access: SharedProject) {
     if (!user) return;
@@ -428,6 +466,7 @@ export default function FreeWorkspace() {
         }
         initial={cloudSql}
         initialBranch={cloudSql.initialBranch}
+        template={cloudSql.template}
       />
     );
   if (workspace)
@@ -481,6 +520,12 @@ export default function FreeWorkspace() {
           {error && (
             <p role="alert" className="text-sm text-red-700">
               {error}
+            </p>
+          )}
+          {requested && resetMode === "off" && (
+            <p className="text-sm text-emerald-800">
+              Selected starter · {requested.name}. You’ll confirm before
+              creating a project.
             </p>
           )}
           {resetMode === "reset" ? (
@@ -542,7 +587,19 @@ export default function FreeWorkspace() {
                       variant="outline"
                       disabled={busy}
                       onClick={() =>
-                        perform(() => githubLogin(signUp ? "signup" : "signin"))
+                        perform(() => {
+                          if (requested) {
+                            try {
+                              sessionStorage.setItem(
+                                pendingStarter,
+                                requested.id + ":" + (Date.now() + 600000),
+                              );
+                            } catch {
+                              /* The picker remains available after login. */
+                            }
+                          }
+                          return githubLogin(signUp ? "signup" : "signin");
+                        })
                       }
                     >
                       {signUp ? "Continue with GitHub" : "Sign in with GitHub"}
@@ -783,6 +840,20 @@ export default function FreeWorkspace() {
             </section>
           ) : saved ? (
             <>
+              {requested && (
+                <p className="rounded-xl border bg-white p-4 text-sm">
+                  Your free project is already in use.{" "}
+                  <a
+                    className="underline"
+                    href={"/demo?template=" + requested.id}
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    Open {requested.name} in a separate playground
+                  </a>{" "}
+                  to keep your project unchanged.
+                </p>
+              )}
               <ProjectOverview
                 key={user.owner + ":" + saved.revision}
                 owner={user.owner}
@@ -918,8 +989,9 @@ export default function FreeWorkspace() {
               <div>
                 <h1>Create a project</h1>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  Start empty or explore a festival database with tickets, shows
-                  and sales. You can create branches in either editor.
+                  Start empty or choose sample data. Subscriptions, Deployments
+                  and Fulfillment open on a preview branch with an unchanged
+                  copy on main.
                 </p>
               </div>
               <form
@@ -929,9 +1001,12 @@ export default function FreeWorkspace() {
                   const data = new FormData(e.currentTarget);
                   void perform(async () => {
                     const name = String(data.get("name")).trim();
-                    const image = await createImage(
-                      data.get("template") === "blank",
-                    );
+                    const id = data.get("template");
+                    const template = starters.find((item) => item.id === id);
+                    if (!template && id !== "blank" && id !== "festival")
+                      throw Error("Choose a starter database.");
+                    const branch = template ? "preview" : "main";
+                    const image = await createImage(id === "blank", template);
                     const res = await project(user, "PUT", name, image);
                     const revision = Number(res.headers.get("x-revision"));
                     if (data.get("editor") === "hosted") {
@@ -945,7 +1020,7 @@ export default function FreeWorkspace() {
                         throw Error(
                           "Project created but the session or revision changed. Refresh Projects.",
                         );
-                      await openCloud(account, "main");
+                      await openCloud(account, branch, template);
                       return;
                     }
                     await enter(
@@ -959,6 +1034,8 @@ export default function FreeWorkspace() {
                         },
                       },
                       image,
+                      branch,
+                      template,
                     );
                   });
                 }}
@@ -968,6 +1045,7 @@ export default function FreeWorkspace() {
                   <Input
                     required
                     name="name"
+                    defaultValue={requested?.name}
                     placeholder="My first database"
                     maxLength={48}
                     pattern="[a-zA-Z0-9][a-zA-Z0-9 ._\-]{0,47}"
@@ -975,14 +1053,26 @@ export default function FreeWorkspace() {
                 </label>
                 <label>
                   Start with
-                  <select name="template">
+                  <select
+                    name="template"
+                    defaultValue={requested?.id ?? "blank"}
+                  >
                     <option value="blank">Empty database</option>
                     <option value="festival">Canopy Festival · 4 tables</option>
+                    {starters.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} · {item.tables.length}{" "}
+                        {item.tables.length === 1 ? "table" : "tables"}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label>
                   Open in
-                  <select name="editor">
+                  <select
+                    name="editor"
+                    defaultValue={requested ? "hosted" : "browser"}
+                  >
                     <option value="browser">
                       Browser editor · save manually
                     </option>
