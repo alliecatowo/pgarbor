@@ -4,8 +4,8 @@
     "controls_count": 52,
     "guc_wiring": {
       "total": 400,
-      "unwired": 81,
-      "wired": 319
+      "unwired": 67,
+      "wired": 333
     },
     "packaging_canonical": "0.1.0-pre-alpha.5"
   },

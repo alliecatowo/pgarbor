@@ -569,7 +569,11 @@ fn validate_replication_config_on_reload(db: &Database) -> Vec<String> {
     if let Some(raw) = db.server_setting("synchronized_standby_slots").filter(|s| !s.trim().is_empty())
         && let Err(e) = parse_synchronized_standby_slots(&raw)
     {
-        warnings.push(format!("WARNING: invalid value for parameter \"synchronized_standby_slots\": {}", e.message));
+        if e.message.contains("synchronized_standby_slots") {
+            warnings.push(format!("WARNING: {}", e.message));
+        } else {
+            warnings.push(format!("WARNING: invalid value for parameter \"synchronized_standby_slots\": {}", e.message));
+        }
     }
     if let Some(raw) = db.server_setting("synchronous_standby_names").filter(|s| !s.trim().is_empty())
         && let Err(e) = SyncStandbyNames::parse(&raw)

@@ -1,5 +1,5 @@
 //! `BranchRecord`: the value stored under directory key `B` + branch_id (ARCHITECTURE §6).
-//! Lease BR-01 (`encode`, `decode`). Everything else here is implemented.
+//! Lease BR-01 (`encode`, `decode` live in `record_codec.rs`). Everything else here is implemented.
 //!
 //! # Byte format (CONTRACT, little-endian, no padding)
 //!

@@ -273,8 +273,9 @@ fn sync_ack_hub_unregister_and_first_timeout_count() {
 
     // Disconnecting `a` unregisters it from both maps and wakes the waiter so `b` promotes to sync.
     let h = Arc::clone(&hub);
+    let first1_bg = first1.clone();
     let waiter = std::thread::spawn(move || {
-        h.wait_for_sync_standby_ack(42, &first1, Duration::from_secs(2))
+        h.wait_for_sync_standby_ack(42, &first1_bg, Duration::from_secs(2))
     });
     std::thread::sleep(Duration::from_millis(20));
     hub.unregister_standby(id_a);
@@ -282,6 +283,24 @@ fn sync_ack_hub_unregister_and_first_timeout_count() {
     assert_eq!(res.commit_seq, 42);
     assert_eq!(res.acked_standbys, 1);
     assert_eq!(hub.standby_positions(), vec![(id_b, 42)]);
+
+    // Stale disconnect generation must not wipe a reconnected standby with the same id.
+    let g1 = hub.register_standby_conn(id_a);
+    let g2 = hub.register_standby_conn(id_a);
+    hub.register_standby_name(id_a, "a");
+    hub.record_ack(id_a, 1, 1, 99);
+    hub.unregister_standby_conn(id_a, g1);
+    assert_eq!(hub.standby_positions(), vec![(id_a, 99), (id_b, 42)]);
+    hub.unregister_standby_conn(id_a, g2);
+    assert_eq!(hub.standby_positions(), vec![(id_b, 42)]);
+
+    // Named standby without any Ack yet still holds priority under FIRST 1 (a, b).
+    hub.register_standby_name(id_a, "a");
+    let err2 = hub
+        .wait_for_sync_standby_ack(42, &first1, Duration::from_millis(40))
+        .expect_err("named standby a with no ack yet must block b");
+    assert_eq!(err2.sqlstate, SqlState::QUERY_CANCELED);
+    assert!(err2.message.contains("(acked 0/1)"), "got: {}", err2.message);
 }
 
 #[test]

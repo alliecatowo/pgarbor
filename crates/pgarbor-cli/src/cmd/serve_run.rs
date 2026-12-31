@@ -246,11 +246,35 @@ pub(super) fn configure_hba_and_tls(
 pub(super) fn build_repl_config(
     opts: &ServeOpts,
     replication_listen: Option<&str>,
+    settings: &[(String, String)],
 ) -> CliResult<Option<pgarbor_repl::ReplicationServerConfig>> {
     if replication_listen.is_some() && opts.read_only {
         return Err(CliError::refused(
             "cannot enable --replication-listen on a --read-only server",
         ));
+    }
+    let lookup = |name: &str| {
+        settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    };
+    let mut rcfg = pgarbor_repl::ReplicationServerConfig::default();
+    rcfg.apply_guc_lookup(lookup).map_err(|e| CliError::refused(e.into_inner().message))?;
+    if let Some(raw_sync) = lookup("sync_replication_slots")
+        && pgarbor::guc_value::parse_bool(&raw_sync)
+            .map_err(|e| CliError::refused(e.into_inner().message))? == Some(true)
+    {
+        let fb_on = lookup("hot_standby_feedback")
+            .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+            .unwrap_or(false);
+        if !fb_on {
+            return Err(CliError::refused(
+                "bad configuration for slot synchronization: \"sync_replication_slots\" requires \"hot_standby_feedback\" to be enabled.",
+            ));
+        }
+        let slot = lookup("primary_slot_name").unwrap_or_default();
+        pgarbor_common::sync_standby_syntax::validate_slot_name(slot.trim())
+            .map_err(|_| CliError::refused(
+                "bad configuration for slot synchronization: \"sync_replication_slots\" requires \"primary_slot_name\" to be specified.",
+            ))?;
     }
     let Some(raw_addr) = replication_listen else {
         return Ok(None);
@@ -268,12 +292,10 @@ pub(super) fn build_repl_config(
             timeout: std::time::Duration::from_millis(opts.replication_sync_timeout_ms),
         },
     };
-    Ok(Some(pgarbor_repl::ReplicationServerConfig {
-        host: rhost,
-        port: rport,
-        sync_mode,
-        ..pgarbor_repl::ReplicationServerConfig::default()
-    }))
+    rcfg.host = rhost;
+    rcfg.port = rport;
+    rcfg.sync_mode = sync_mode;
+    Ok(Some(rcfg))
 }
 
 pub(super) fn start_repl_server(

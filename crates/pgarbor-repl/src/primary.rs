@@ -1,11 +1,10 @@
 //! Primary-side replication streaming server, `SyncAckHub`, and `ReplicatedServer`.
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pgarbor::Database;
 use pgarbor_common::{PageId, PgError, Result, SqlState};
@@ -27,184 +26,9 @@ use crate::{
     REPL_MAGIC, REPL_PROTOCOL_VERSION,
 };
 
-#[derive(Debug, Default)]
-struct SyncAckState {
-    latest_commit_seq: u64,
-    standby_flushed: HashMap<[u8; 16], u64>,
-    standby_names: HashMap<[u8; 16], String>,
-    stop: bool,
-}
-
-/// Coordinates commit wakeups and synchronous standby flush acknowledgments using its own
-/// `Mutex` + `Condvar`, completely independent of the container's writer mutex.
-#[derive(Debug, Default)]
-pub struct SyncAckHub {
-    state: Mutex<SyncAckState>,
-    cv: Condvar,
-}
-
-impl SyncAckHub {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Notify replication senders that the primary committed `commit_seq` (writer lock already released).
-    pub fn notify_primary_commit(&self, commit_seq: u64) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if commit_seq > st.latest_commit_seq {
-            st.latest_commit_seq = commit_seq;
-        }
-        self.cv.notify_all();
-    }
-
-    /// Wait briefly for `latest_commit_seq > after_seq` or shutdown.
-    pub(crate) fn wait_for_commit_advance(&self, after_seq: u64, timeout: Duration) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.stop || guard.latest_commit_seq > after_seq {
-            return !guard.stop;
-        }
-        let (guard, _) = self.cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
-        !guard.stop
-    }
-
-    /// Record a durable flush ack from a connected standby matching `expected_epoch`.
-    pub fn record_ack(&self, standby_id: [u8; 16], writer_epoch: u64, expected_epoch: u64, flushed_seq: u64) {
-        if writer_epoch != expected_epoch {
-            return;
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = st.standby_flushed.entry(standby_id).or_insert(0);
-        if flushed_seq > *entry {
-            *entry = flushed_seq;
-            self.cv.notify_all();
-        }
-    }
-
-    /// Wait until `min_standbys` standbys have durably flushed `commit_seq`.
-    /// Never acquires the primary's writer mutex so concurrent writers make progress.
-    pub fn wait_for_sync_ack(&self, commit_seq: u64, mode: &SyncReplMode) -> Result<SyncAckResult> {
-        let (min_standbys, timeout) = match mode {
-            SyncReplMode::Async => {
-                return Ok(SyncAckResult { commit_seq, acked_standbys: 0, waited: Duration::ZERO });
-            }
-            SyncReplMode::Sync { min_standbys, timeout } => (*min_standbys, *timeout),
-        };
-        if min_standbys == 0 {
-            return Ok(SyncAckResult { commit_seq, acked_standbys: 0, waited: Duration::ZERO });
-        }
-        let start = Instant::now();
-        let deadline = start + timeout;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let acked = guard.standby_flushed.values().filter(|&&s| s >= commit_seq).count();
-            if acked >= min_standbys {
-                return Ok(SyncAckResult {
-                    commit_seq,
-                    acked_standbys: acked,
-                    waited: start.elapsed(),
-                });
-            }
-            if guard.stop {
-                return Err(PgError::new(
-                    SqlState::ADMIN_SHUTDOWN,
-                    format!("server shutting down while waiting for synchronous standby acknowledgment of commit {commit_seq}"),
-                ));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(PgError::new(
-                    SqlState::QUERY_CANCELED,
-                    format!(
-                        "timed out waiting for synchronous standby acknowledgment of commit {commit_seq} (acked {acked}/{min_standbys})"
-                    ),
-                ));
-            }
-            let (next, _) = self
-                .cv
-                .wait_timeout(guard, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-        }
-    }
-
-    /// Record the `application_name` associated with a connected standby id.
-    pub fn register_standby_name(&self, standby_id: [u8; 16], application_name: impl Into<String>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.standby_names.insert(standby_id, application_name.into());
-        self.cv.notify_all();
-    }
-
-    /// Remove a disconnected standby from both flush tracking and name registration.
-    pub fn unregister_standby(&self, standby_id: [u8; 16]) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let r1 = st.standby_flushed.remove(&standby_id).is_some();
-        let r2 = st.standby_names.remove(&standby_id).is_some();
-        if r1 || r2 { self.cv.notify_all(); }
-    }
-
-    /// Wait until `sync_names` (PG 18.7 `synchronous_standby_names`) is satisfied for `commit_seq`.
-    /// Never acquires the primary's writer mutex.
-    pub fn wait_for_sync_standby_ack(
-        &self,
-        commit_seq: u64,
-        sync_names: &SyncStandbyNames,
-        timeout: Duration,
-    ) -> Result<SyncAckResult> {
-        if !sync_names.is_enabled() {
-            return Ok(SyncAckResult { commit_seq, acked_standbys: 0, waited: Duration::ZERO });
-        }
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let standbys: Vec<(&str, u64)> = guard
-                .standby_flushed
-                .iter()
-                .map(|(id, &seq)| (guard.standby_names.get(id).map_or("", String::as_str), seq))
-                .collect();
-            let acked = sync_names.acked_standbys_for_commit(commit_seq, &standbys);
-            if sync_names.is_commit_satisfied(commit_seq, &standbys) {
-                return Ok(SyncAckResult { commit_seq, acked_standbys: acked, waited: start.elapsed() });
-            }
-            if guard.stop {
-                return Err(PgError::new(
-                    SqlState::ADMIN_SHUTDOWN,
-                    format!("server shutting down while waiting for synchronous standby acknowledgment of commit {commit_seq}"),
-                ));
-            }
-            let now = Instant::now();
-            if deadline.is_some_and(|d| now >= d) {
-                return Err(PgError::new(
-                    SqlState::QUERY_CANCELED,
-                    format!(
-                        "timed out waiting for synchronous standby acknowledgment of commit {commit_seq} (acked {acked}/{})",
-                        sync_names.required_standbys()
-                    ),
-                ));
-            }
-            let remaining = deadline.map_or(Duration::from_secs(3600), |d| d.saturating_duration_since(now));
-            let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
-            guard = next;
-        }
-    }
-
-    pub fn standby_positions(&self) -> Vec<([u8; 16], u64)> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<_> = st.standby_flushed.iter().map(|(&k, &v)| (k, v)).collect();
-        out.sort_unstable();
-        out
-    }
-
-    pub fn request_stop(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.stop = true;
-        self.cv.notify_all();
-    }
-
-    pub fn is_stopping(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).stop
-    }
-}
+#[path = "sync_ack_hub.rs"]
+mod sync_ack_hub;
+pub use sync_ack_hub::SyncAckHub;
 
 /// Primary-side TCP streaming server shipping reachable new pages and history entries.
 pub struct ReplicationServer {
@@ -625,6 +449,7 @@ fn serve_standby_stream(
     let conn_closed = Arc::new(AtomicBool::new(false));
     let r_closed = Arc::clone(&conn_closed);
     let bound_standby_id = hello.standby_id;
+    let conn_gen = hub.register_standby_conn(bound_standby_id);
     let reader_handle = std::thread::Builder::new()
         .name("pgarbor-repl-ack-reader".to_string())
         .spawn(move || {
@@ -758,6 +583,6 @@ fn serve_standby_stream(
     if let Some(rh) = reader_handle {
         let _ = rh.join();
     }
-    hub.unregister_standby(bound_standby_id);
+    hub.unregister_standby_conn(bound_standby_id, conn_gen);
     result
 }

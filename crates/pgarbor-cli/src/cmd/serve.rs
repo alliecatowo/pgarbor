@@ -138,7 +138,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             crate::transcript_file::JsonlFileSink::open(path)?,
         )));
     }
-    let repl_cfg = serve_run::build_repl_config(opts, resolved.replication_listen.as_deref())?;
+    let repl_cfg = serve_run::build_repl_config(opts, resolved.replication_listen.as_deref(), &cfg.command_line_gucs)?;
     cfg.oidc = crate::serve_runtime::parse_oidc_env()?;
     cfg.masking = crate::serve_runtime::load_masking_config(opts.masking_config.as_deref())?;
     cfg.validate()

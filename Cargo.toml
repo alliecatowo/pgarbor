@@ -323,6 +323,11 @@ needless_bitwise_bool = "deny"
 while_float = "deny"
 manual_midpoint = "deny"
 unnecessary_safety_comment = "deny"
+verbose_bit_mask = "deny"
+equatable_if_let = "deny"
+lossy_float_literal = "deny"
+enum_glob_use = "deny"
+range_plus_one = "deny"
 
 [profile.dev]
 debug = 0
