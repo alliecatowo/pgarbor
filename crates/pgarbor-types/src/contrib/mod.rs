@@ -298,7 +298,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     let found = match symbol.split_once('_') {
         Some(("hstore", _)) => hstore::call(session.env.database_text().encoding, symbol, args)?,
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
-        Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
+        Some(("cube" | "distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,
         Some(("pg" | "pgp", _)) => pgcrypto::call(session, symbol, args)?,
         Some(("uuid", _)) => uuid_ossp::call(session.env.database_text().encoding, symbol, args)?,

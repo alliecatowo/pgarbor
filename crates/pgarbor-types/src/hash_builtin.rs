@@ -252,11 +252,11 @@ fn hash_with_kind(
         (HashKind::Bool, Datum::Bool(b)) => hash_u32(u32::from(*b), seed),
         (HashKind::Char, Datum::Char(c)) => hash_u32((*c as i8 as i32) as u32, seed),
         (HashKind::Int2, Datum::Int2(v)) => hash_u32((*v as i32) as u32, seed),
-        (HashKind::Int4, Datum::Int4(v)) | (HashKind::Int4, Datum::Date(v)) => hash_u32(*v as u32, seed),
-        (HashKind::Int8, Datum::Int8(v))
-        | (HashKind::Int8, Datum::Time(v))
-        | (HashKind::Int8, Datum::Timestamp(v))
-        | (HashKind::Int8, Datum::TimestampTz(v)) => hash_i64(*v, seed),
+        (HashKind::Int4, Datum::Int4(v) | Datum::Date(v)) => hash_u32(*v as u32, seed),
+        (
+            HashKind::Int8,
+            Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v),
+        ) => hash_i64(*v, seed),
         (HashKind::Oid, Datum::Oid(v)) => hash_u32(*v, seed),
         (HashKind::Tid, Datum::Int8(_)) => hash_bytes(&tid::hash_image(d)?, seed),
         (HashKind::Float4, Datum::Float4(f)) => hash_float(f64::from(*f), seed),

@@ -152,7 +152,7 @@ fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &Sta
     match &out.result {
         StatementResult::Empty => io.send(&Backend::EmptyQueryResponse)?,
         StatementResult::Command { tag } | StatementResult::Rows { tag, .. } => {
-            io.send_command_complete(tag)?
+            io.send_command_complete(tag)?;
         }
     }
     reporter.note_all(&out.param_status);

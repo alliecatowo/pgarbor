@@ -123,7 +123,7 @@ impl<'a> DchFromCtx<'a> {
                                     self.out.dyn_tz = None;
                                 }
                                 TzAbbrev::Dynamic { word, session } => {
-                                    self.out.dyn_tz = Some((word, session))
+                                    self.out.dyn_tz = Some((word, session));
                                 }
                             }
                             self.s += tzlen;

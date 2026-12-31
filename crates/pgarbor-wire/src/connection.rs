@@ -116,7 +116,7 @@ fn run_replication_session(
         )
     }));
     match outcome {
-        Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
+        Ok(Ok(()) | Err(WireError::Closed | WireError::Io(_))) => {}
         Ok(Err(WireError::Shutdown)) => {
             let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
@@ -167,7 +167,7 @@ fn finish_session_outcome(
     outcome: std::thread::Result<WireResult<()>>,
 ) {
     match outcome {
-        Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
+        Ok(Ok(()) | Err(WireError::Closed | WireError::Io(_))) => {}
         Ok(Err(WireError::Shutdown)) => {
             let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }

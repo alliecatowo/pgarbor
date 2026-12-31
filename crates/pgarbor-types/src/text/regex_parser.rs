@@ -240,7 +240,7 @@ impl Parser {
                         match self.lexescape(false)? {
                             Esc::Ch(c) => atom = Node::Char(c),
                             Esc::Cls(cl, neg) => {
-                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)], byte_order: None }))
+                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)], byte_order: None }));
                             }
                             Esc::Assert(k) => return Ok(Some(Node::Assert(k))),
                             Esc::Backref(k) => atom = self.check_backref(k, look)?,
@@ -310,7 +310,7 @@ impl Parser {
     fn try_word_bracket(&mut self) -> Option<Node> {
         if self.peek() == Some('[')
             && self.peek_at(1) == Some(':')
-            && matches!(self.peek_at(2), Some('<') | Some('>'))
+            && matches!(self.peek_at(2), Some('<' | '>'))
             && self.peek_at(3) == Some(':')
             && self.peek_at(4) == Some(']')
             && self.peek_at(5) == Some(']')
@@ -391,22 +391,22 @@ impl Parser {
         // (min, max, lazy, comma_form)
         let q: (u32, Option<u32>, bool, bool);
         match (self.flavor, self.peek()) {
-            (Flavor::Are, Some('*')) | (Flavor::Ere, Some('*')) | (Flavor::Bre, Some('*')) => {
+            (Flavor::Are | Flavor::Ere | Flavor::Bre, Some('*')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
                 q = (0, None, lazy, false);
             }
-            (Flavor::Are, Some('+')) | (Flavor::Ere, Some('+')) => {
+            (Flavor::Are | Flavor::Ere, Some('+')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
                 q = (1, None, lazy, false);
             }
-            (Flavor::Are, Some('?')) | (Flavor::Ere, Some('?')) => {
+            (Flavor::Are | Flavor::Ere, Some('?')) => {
                 self.i += 1;
                 let lazy = self.lazy_suffix();
                 q = (0, Some(1), lazy, false);
             }
-            (Flavor::Are, Some('{')) | (Flavor::Ere, Some('{')) => {
+            (Flavor::Are | Flavor::Ere, Some('{')) => {
                 // '{' starts a bound only when a digit follows (possibly after whitespace).
                 let save = self.i;
                 self.i += 1;

@@ -216,7 +216,7 @@ pub fn quote_identifier_with(ident: &str, quote_all: bool) -> Result<String> {
     let bytes = ident.as_bytes();
     let first = bytes.first().copied();
     let mut safe = !quote_all
-        && matches!(first, Some(b'a'..=b'z') | Some(b'_'))
+        && matches!(first, Some(b'a'..=b'z' | b'_'))
         && bytes.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
     if safe && QUOTED_KEYWORDS.binary_search(&ident).is_ok() {
         safe = false;

@@ -343,7 +343,8 @@ impl AggState for FloatStats {
         let mut sxx = self.sxx;
         if old_n > 0.0 {
             let tmp = newval.mul_add(n, -sx);
-            sxx += tmp * tmp / (n * old_n);
+            let denom = n * old_n;
+            sxx += tmp * tmp / denom;
             if sx.is_infinite() || sxx.is_infinite() {
                 if !self.sx.is_infinite() && !newval.is_infinite() {
                     return Err(float_overflow());

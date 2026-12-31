@@ -33,7 +33,7 @@ fn scan_ulong_base0(b: &[u8]) -> Scan {
     }
     let mut base: u32 = 10;
     if i < b.len() && b[i] == b'0' {
-        let hex_prefix = matches!(b.get(i + 1), Some(b'x') | Some(b'X'))
+        let hex_prefix = matches!(b.get(i + 1), Some(b'x' | b'X'))
             && b.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit());
         if hex_prefix {
             base = 16;

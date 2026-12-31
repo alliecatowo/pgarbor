@@ -97,7 +97,7 @@ fn value_end(b: &[u8], i: usize) -> Result<usize> {
     match b.get(i) {
         None => Err(malformed_json()),
         Some(b'"') => string_end(b, i),
-        Some(b'{') | Some(b'[') => {
+        Some(b'{' | b'[') => {
             let mut depth = 0usize;
             let mut j = i;
             while j < b.len() {
@@ -313,7 +313,7 @@ fn json_get(s: &str, steps: &[JStep], as_text: bool) -> Result<Option<String>> {
     let (vs, ve) = if steps.is_empty() {
         let end = value_end(b, start)?;
         match b.get(start) {
-            Some(b'{') | Some(b'[') => (start, end),
+            Some(b'{' | b'[') => (start, end),
             _ => (0, end),
         }
     } else {

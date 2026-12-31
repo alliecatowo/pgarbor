@@ -31,7 +31,7 @@ pub fn decode_numeric_zone(s: &str) -> Result<std::result::Result<i32, DtErr>> {
 /// PG `DecodeTimezone`: `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss` -> seconds WEST (PG sign).
 pub(super) fn decode_timezone(s: &str) -> R<i32> {
     let b = s.as_bytes();
-    if !matches!(b.first(), Some(b'+') | Some(b'-')) {
+    if !matches!(b.first(), Some(b'+' | b'-')) {
         return bad_format();
     }
     let (hr0, n, er) = strtoint(&b[1..]);

@@ -283,7 +283,7 @@ impl Parser {
                             }
                             Self::collating_element(&name, E_ECOLLATE)?
                         }
-                        Some('=') | Some(':') => return Err(E_ERANGE),
+                        Some('=' | ':') => return Err(E_ERANGE),
                         Some(_) => '[',
                     },
                     '\\' if self.flavor == Flavor::Are => {
