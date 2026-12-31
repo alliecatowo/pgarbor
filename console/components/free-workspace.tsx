@@ -1248,8 +1248,8 @@ export default function FreeWorkspace() {
                 owner={user.owner}
                 busy={busy}
                 perform={perform}
-                add={async () => {
-                  const result = await keys().passkey.addPasskey();
+                add={async (name) => {
+                  const result = await keys().passkey.addPasskey({ name });
                   if (result.error)
                     throw Error(
                       "Passkey registration did not complete. Sign in again and retry.",

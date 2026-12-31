@@ -27,7 +27,13 @@ export function RecoverySettings({
       aria-label="Password recovery"
       className="grid min-w-0 gap-2 border-t pt-3"
     >
-      <h2 className="font-semibold">Password recovery</h2>
+      <h2
+        id="password-recovery"
+        tabIndex={-1}
+        className="font-semibold scroll-mt-24"
+      >
+        Password recovery
+      </h2>
       <p>
         {expires
           ? "Code expires " +
