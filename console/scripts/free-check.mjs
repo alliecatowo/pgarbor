@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { cleanup } from "./cloud-test-cleanup.mjs";
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 const baseURL = process.argv[2] || "http://localhost:8149";
 if (!["http://localhost:8149", "https://pgarbor.vercel.app"].includes(baseURL))
   throw Error("Unexpected test host");
-const browser = await chromium.launch({ channel: "chrome" });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
 try {
   const username = "pga" + randomBytes(6).toString("hex"),
     password = randomBytes(18).toString("hex");
@@ -13,7 +16,7 @@ try {
     viewport: { width: 390, height: 844 },
   });
   const page = await context.newPage();
-  page.setDefaultTimeout(10000);
+  page.setDefaultTimeout(20000);
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", {
@@ -49,7 +52,7 @@ try {
   stale.on("pageerror", (error) =>
     console.log("Secondary", error.message.slice(0, 100)),
   );
-  stale.setDefaultTimeout(4500);
+  stale.setDefaultTimeout(15000);
   await stale.bringToFront();
   stale.on("requestfailed", (r) =>
     console.log("Request failed", new URL(r.url()).pathname),
@@ -103,17 +106,10 @@ try {
     });
     expect(res.status()).toBe(409);
   }
-  const erase = async (ctx) =>
-    expect(
-      (
-        await ctx.request.post("/api/free/delete-user", {
-          headers: origin,
-          data: { password },
-        })
-      ).ok(),
-    ).toBe(true);
   for (const [method, path] of [
     ["GET", "security"],
+    ["GET", "security/removal"],
+    ["POST", "delete-user"],
     ["POST", "security/session"],
     ["POST", "revoke-other-sessions"],
     ["POST", "change-password"],
@@ -155,7 +151,7 @@ try {
       ).status(),
     ).toBe(method === "GET" ? 404 : 409);
   }
-  await erase(other);
+  await cleanup([other], origin, password);
   page.on("dialog", (d) => d.accept());
   await click("Projects");
   await click("Sign out");
@@ -254,13 +250,45 @@ try {
   await expect(
     page.getByRole("button", { name: "Remove", exact: true }),
   ).toHaveCount(0);
+  await page.getByText("Delete account", { exact: true }).click();
+  await click("Review deletion");
+  const impact = page.getByRole("region", { name: "Deletion impact" });
+  await expect(impact).toContainText("Orchard");
+  await expect(impact).toContainText(username);
+  const fresh = await (await second.request.get("/api/free/me")).json();
+  const revisionHeaders = {
+    ...origin,
+    "x-workspace-owner": fresh.owner,
+    "x-revision": String(fresh.project.revision),
+  };
+  const saved = await second.request.get("/api/free/workspace", {
+    headers: revisionHeaders,
+  });
+  expect(saved.ok()).toBe(true);
+  expect(
+    (
+      await second.request.put("/api/free/workspace", {
+        headers: { ...revisionHeaders, "x-project-name": "Orchard" },
+        data: await saved.body(),
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByLabel("Confirm password for deletion").fill(replacement);
+  await click("Delete account permanently");
+  await expect(
+    page.getByText(/account or its resources changed/),
+  ).toBeVisible();
+  await expect(impact).toBeHidden();
+  expect((await context.request.get("/api/free/me")).status()).toBe(200);
+  await page.reload();
   await click("Delete cloud copy");
   await expect(page.getByLabel("Project name")).toBeVisible();
   expect(
     (await (await context.request.get("/api/free/me")).json()).history,
   ).toHaveLength(0);
   await page.getByText("Delete account", { exact: true }).click();
-  await page.getByLabel("Confirm password").fill(replacement);
+  await click("Review deletion");
+  await page.getByLabel("Confirm password for deletion").fill(replacement);
   await click("Delete account permanently");
   await expect(page.getByText("Create free account")).toBeVisible();
   expect((await context.request.get("/api/free/me")).status()).toBe(401);

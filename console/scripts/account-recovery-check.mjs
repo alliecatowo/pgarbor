@@ -88,7 +88,25 @@ assert.equal(
 );
 assert.equal((await recover(finalCode)).status, 400);
 await issue();
-assert.equal((await a("delete-user", { password })).status, 200);
+const review = await a("security/removal", null, owner);
+assert.equal(review.status, 200);
+assert.match(review.headers.get("cache-control"), /no-store/);
+const { guard } = await review.json();
+assert.equal((await a("delete-user", { password, guard })).status, 409);
+assert.equal((await other("security/removal", null, owner)).status, 409);
+assert.equal(
+  (await other("delete-user", { password, guard }, owner)).status,
+  409,
+);
+assert.equal((await a("delete-user", { password }, owner)).status, 409);
+assert.equal(
+  (await a("delete-user", { password: secret(), guard }, owner)).status,
+  403,
+);
+assert.equal((await a("me")).status, 200);
+assert.equal((await a("delete-user", { password, guard }, owner)).status, 200);
+assert.equal((await a("me")).status, 401);
+assert.equal((await other("me")).status, 200);
 assert.equal(db.prepare("SELECT count(*) n FROM account_recovery").get().n, 0);
 console.log(
   "Recovery issuance, expiry, rotation, throttle, simultaneous use, isolation, session invalidation, password change and deletion passed",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { accountRemoval } from "./account-removal.mjs";
 import { sampleServices, serviceStatus } from "./status.mjs";
 import {
   registry,
@@ -41,7 +42,6 @@ const endpoints = new Set([
   "POST /sign-in/email",
   "POST /sign-up/email",
   "POST /sign-out",
-  "POST /delete-user",
   "GET /passkey/generate-register-options",
   "POST /passkey/verify-registration",
   "GET /passkey/generate-authenticate-options",
@@ -99,7 +99,6 @@ async function handle(request, env, attribute, ctx) {
     });
   const auth = betterAuth({
     ...loginOptions(env),
-    user: { deleteUser: { enabled: true } },
     baseURL: env.ORIGIN,
     basePath: base,
     secret: env.AUTH_SECRET,
@@ -174,12 +173,6 @@ async function handle(request, env, attribute, ctx) {
           newPassword,
           revokeOtherSessions: true,
         });
-      }
-      if (path === "/delete-user") {
-        const { password } = JSON.parse(body);
-        if (typeof password !== "string" || !password.length)
-          return reject(400);
-        body = JSON.stringify({ password });
       }
       if (path.endsWith("/email")) {
         const { username, password } = JSON.parse(body);
@@ -297,6 +290,11 @@ async function handle(request, env, attribute, ctx) {
       return reject(204);
     }
   }
+  if (
+    (path === "/delete-user" && request.method === "POST") ||
+    (path === "/security/removal" && request.method === "GET")
+  )
+    return accountRemoval(request, env, auth, session, headers);
   attribute(owner);
   if (path === "/me" && request.method === "GET") {
     const [current, history, pending] = await env.DB.batch([
