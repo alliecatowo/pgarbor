@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import plans from "@/lib/plans.json";
+import { PreviewWorkload } from "./preview-workload";
+import { additions, sampleWorkload } from "@/lib/preview-workload";
 import { level } from "@/lib/limits";
 
 const fields = [
@@ -42,7 +44,11 @@ export default function Plans({
 }) {
   const [annual, setAnnual] = useState(false);
   const [inputs, setInputs] = useState(scenario ?? defaults);
-  const values = fields.map(([key, label, step]) => {
+  const [retention, setRetention] = useState("1");
+  const [enabled, toggle] = useState(false);
+  const [workload, edit] = useState(sampleWorkload);
+  const extra = enabled ? additions(workload) : null;
+  const baseline = fields.map(([key, label, step]) => {
     const n = Number(inputs[key]);
     const valid =
       inputs[key] !== "" &&
@@ -57,6 +63,30 @@ export default function Plans({
       value: observed ? observed[key] : valid ? n : null,
     };
   });
+  const days = Number(retention);
+  const validDays =
+    retention !== "" && Number.isInteger(days) && days >= 0 && days <= 1000000;
+  const values: {
+    key: Metric | "retention_days";
+    label: string;
+    value: number | null;
+  }[] = baseline.map(({ key, label, value }) => {
+    if (key === "projects" || key === "members" || !enabled)
+      return { key, label, value };
+    const total = value === null || !extra ? null : value + extra[key];
+    // Avoid a spurious overage when decimal inputs add to an exact limit.
+    return {
+      key,
+      label,
+      value: total === null ? null : Number(total.toPrecision(15)),
+    };
+  });
+  if (!observed)
+    values.push({
+      key: "retention_days",
+      label: "Backup days",
+      value: validDays ? days : null,
+    });
   const options = (["builder", "team"] as const).map((id) => {
     const plan = plans[id];
     const metrics = values.map(({ key, label, value }) => ({
@@ -101,12 +131,12 @@ export default function Plans({
         <p className="my-3 max-w-2xl text-sm text-muted-foreground">
           {observed
             ? "Seats include everyone in this organization. Other meters cover your visible pilot teams only. Each active review link counts once, even across repositories."
-            : "Start with a sample month. Change the numbers to see when a second developer or more parallel PRs would put you on Team. Your sandbox stays in this tab."}
+            : "Start with a sample month. Set your backup window and model additional pull requests to find the smallest plan that fits. Calculations stay in this tab."}
         </p>
       )}
       {!observed && (
         <div className="my-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {values.map(({ key, label, step, value }) => (
+          {baseline.map(({ key, label, step, value }) => (
             <label key={key} className="space-y-1 text-xs font-medium">
               <span>{label}</span>
               <Input
@@ -122,7 +152,27 @@ export default function Plans({
               />
             </label>
           ))}
+          <label className="space-y-1 text-xs font-medium">
+            <span>Backup days required</span>
+            <Input
+              type="number"
+              min={0}
+              step={1}
+              max={1000000}
+              aria-invalid={!validDays}
+              value={retention}
+              onChange={(e) => setRetention(e.target.value)}
+            />
+          </label>
         </div>
+      )}
+      {!observed && (
+        <PreviewWorkload
+          enabled={enabled}
+          toggle={toggle}
+          values={workload}
+          edit={edit}
+        />
       )}
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <div
@@ -149,6 +199,9 @@ export default function Plans({
             onClick={() => {
               setInputs(scenario ?? defaults);
               setAnnual(false);
+              setRetention("1");
+              toggle(false);
+              edit(sampleWorkload);
             }}
           >
             <RotateCcw />
@@ -156,6 +209,101 @@ export default function Plans({
           </Button>
         )}
       </div>
+      <p className="mt-4 text-sm font-medium" role="status">
+        {unknown
+          ? observed
+            ? "Build or SQL timing is incomplete. Plan fit is unknown."
+            : scenario
+              ? "Fill in missing estimates to compare plans. Use whole counts and at least one member."
+              : "Enter valid amounts. Use whole counts and at least one member."
+          : fit
+            ? (fit.id === "builder" ? "Builder" : "Team") +
+              " fits " +
+              (observed ? "these measurements." : "this scenario.")
+            : "Both plans would need more capacity."}{" "}
+        $0 due today.
+      </p>
+      {fit?.id === "team" && !observed && (
+        <p className="mt-1 text-xs">
+          Above Builder limits ·{" "}
+          {options[0].metrics
+            .filter((m) => m.status === "Over limit")
+            .map((m) => m.label)
+            .join(", ")}
+        </p>
+      )}
+      {!observed && !unknown && (
+        <div className="my-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-sm">
+          <div className="min-w-0 flex-1 basis-56">
+            {fit ? (
+              <>
+                <strong>
+                  {money(annual ? fit.plan.year : fit.plan.month * 12)} for 12
+                  months
+                </strong>
+                <p className="text-xs">
+                  {annual ? "One annual payment" : "12 monthly payments"} ·{" "}
+                  {money((annual ? fit.plan.year : fit.plan.month * 12) / 12)}{" "}
+                  per month on average
+                </p>
+              </>
+            ) : (
+              <p>
+                Above Team limits ·{" "}
+                {options[1].metrics
+                  .filter((m) => m.status === "Over limit")
+                  .map((m) => m.label)
+                  .join(", ")}
+              </p>
+            )}
+          </div>
+          <Button
+            variant="outline"
+            type="button"
+            onClick={() => {
+              const estimate = {
+                version: 1,
+                proposed: true,
+                currency: "USD",
+                term: annual ? "year" : "month",
+                baseline: Object.fromEntries(
+                  baseline.map((m) => [m.key, m.value]),
+                ),
+                additionalPreviews: enabled
+                  ? { inputs: workload, totals: extra }
+                  : null,
+                requirements: Object.fromEntries(
+                  values.map((m) => [m.key, m.value]),
+                ),
+                recommended: fit?.id ?? null,
+                twelveMonthCents: fit
+                  ? annual
+                    ? fit.plan.year
+                    : fit.plan.month * 12
+                  : null,
+                plans: options.map((o) => ({
+                  id: o.id,
+                  proposal: o.plan,
+                  exceeded: o.metrics
+                    .filter((m) => m.status === "Over limit")
+                    .map((m) => m.key),
+                })),
+              };
+              const a = document.createElement("a");
+              a.href = URL.createObjectURL(
+                new Blob([JSON.stringify(estimate, null, 2)], {
+                  type: "application/json",
+                }),
+              );
+              a.download = "pgarbor-estimate.json";
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+            }}
+          >
+            Download estimate
+          </Button>
+        </div>
+      )}
       <div className="grid min-w-0 gap-3 md:grid-cols-2">
         {options.map(({ id, plan, metrics }) => (
           <article
@@ -229,25 +377,11 @@ export default function Plans({
           </article>
         ))}
       </div>
-      <p className="mt-4 text-sm font-medium" role="status">
-        {unknown
-          ? observed
-            ? "Build or SQL timing is incomplete. Plan fit is unknown."
-            : scenario
-              ? "Fill in missing estimates to compare plans. Use whole counts and at least one member."
-              : "Enter valid amounts. Use whole counts and at least one member."
-          : fit
-            ? (fit.id === "builder" ? "Builder" : "Team") +
-              " fits " +
-              (observed ? "these measurements." : "this scenario.")
-            : "Both plans would need more capacity."}{" "}
-        $0 due today.
-      </p>
       <p className="my-2 text-xs leading-relaxed text-muted-foreground">
         {observed &&
           "Projects count ready snapshots. Compute estimates combine successful builds and server SQL elapsed time, including failed runs. Storage uses snapshot size. Outbound traffic uses prepared downloads. Actual costs can differ. "}
-        Proposed USD prices per workspace. Allowances reset monthly on either
-        term. Checkout is disabled.
+        Proposed USD prices per workspace. Compute and outbound allowances reset
+        monthly on either term. Checkout is disabled.
       </p>
       <a
         href="https://pgarbor.vercel.app/pricing/"

@@ -3,7 +3,12 @@ import { freeOrigin } from "@/lib/free";
 import Plans from "@/components/plans";
 import Link from "next/link";
 import { Frame } from "../frame";
-export const metadata = { title: "Pricing" };
+export const metadata = {
+  title: "Pricing",
+  description:
+    "Compare proposed PGArbor plans using your team size, pull request workload, compute, storage and backup requirements.",
+  alternates: { canonical: "/pricing/" },
+};
 export default async function Pricing() {
   const free = !!freeOrigin((await headers()).get("host"));
   return (
@@ -16,8 +21,8 @@ export default async function Pricing() {
           your team works.
         </h1>
         <p className="lede">
-          Start on your machine. Estimate a shared workspace for private
-          previews, managed compute and recovery. All prices are proposals.
+          See what another repository, a week of backups or more PR previews
+          would cost. Compare monthly and annual proposals before you commit.
         </p>
         <section className="local">
           <div>

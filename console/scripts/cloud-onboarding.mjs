@@ -181,6 +181,10 @@ try {
   await planner.getByLabel("Compute hours").fill("2");
   await planner.getByLabel("Outbound (GB)").fill("0.5");
   await expect(planner).toContainText("Builder fits this scenario");
+  await planner.getByLabel("Backup days required").fill("7");
+  await expect(planner).toContainText("Above Builder limits · Backup days");
+  await planner.getByLabel("Add a PR preview workload").check();
+  await expect(planner).toContainText("+180");
   await planner.getByLabel("Organization members").fill("3");
   await click("Yearly");
   await expect(planner).toContainText("Team fits this scenario");
@@ -192,6 +196,10 @@ try {
       .evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
   ).toBe(true);
   await click("Reset estimates");
+  await expect(planner.getByLabel("Backup days required")).toHaveValue("1");
+  await expect(
+    planner.getByLabel("Add a PR preview workload"),
+  ).not.toBeChecked();
   await expect(planner.getByLabel("Compute hours")).toHaveValue("");
   await click("History");
   await expect(planner).toBeHidden();
