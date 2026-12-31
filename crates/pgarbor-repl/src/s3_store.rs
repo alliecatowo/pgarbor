@@ -285,7 +285,7 @@ impl S3ObjectStore {
 
     fn put_inner(&self, key: &str, data: &[u8]) -> Result<()> {
         let full = self.full_key(key)?;
-        let ct = if key.ends_with(".json") { "application/json" } else { "application/octet-stream" };
+        let ct = if std::path::Path::new(key).extension().is_some_and(|e| e == "json") { "application/json" } else { "application/octet-stream" };
         let resp = self.send_s3("PUT", &self.object_uri(&full), &[], Some(ct), data)?;
         if (200..=299).contains(&resp.status) { return Ok(()); }
         Err(PgError::new(SqlState::IO_ERROR, format!("S3 PUT {key} HTTP {}", resp.status)))

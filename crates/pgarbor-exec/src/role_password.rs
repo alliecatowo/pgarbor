@@ -41,9 +41,14 @@ fn scram_secret(password: &str, salt: &[u8], iterations: i64, check: &dyn Fn() -
 fn md5_secret(password: &str, role: &str) -> Result<String> {
     let mut data = password.as_bytes().to_vec();
     data.extend_from_slice(role.as_bytes());
+    use std::fmt::Write as _;
     let digest = pgarbor_types::crypto::md5(&data)?;
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("md5{hex}"))
+    let mut out = String::with_capacity(3 + digest.len() * 2);
+    out.push_str("md5");
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 /// Whether a stored secret is one of the empty password (PG `plain_crypt_verify` with "").

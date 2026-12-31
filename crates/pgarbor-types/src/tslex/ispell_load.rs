@@ -38,7 +38,7 @@ fn condition(text: &str) -> Vec<Atom> {
                 let count = count.parse::<usize>().unwrap_or(1).clamp(1, MAX_WORD_BYTES);
                 if let Some(Atom { class: Class::One(c), star }) = out.last() {
                     let (c, star) = (*c, *star);
-                    out.extend((1..count).map(|_| Atom { class: Class::One(c), star }));
+                    out.extend(std::iter::repeat_with(|| Atom { class: Class::One(c), star }).take(count - 1));
                 }
                 continue;
             }

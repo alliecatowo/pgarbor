@@ -149,7 +149,7 @@ fn tear_op(buf: &mut Vec<u8>, op: &Pending, sector_size: usize, rng: &mut DetRng
             }
             bounds.push(end);
             let n = bounds.len() - 1;
-            let mut keep: Vec<bool> = (0..n).map(|_| rng.below(2) == 1).collect();
+            let mut keep: Vec<bool> = std::iter::repeat_with(|| rng.below(2) == 1).take(n).collect();
             if n >= 2 {
                 let kept = keep.iter().filter(|k| **k).count();
                 if kept == 0 {

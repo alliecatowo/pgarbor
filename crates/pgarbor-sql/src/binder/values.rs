@@ -146,7 +146,7 @@ fn bind_standalone(b: &mut Binder, values: &Values) -> Result<BoundValues> {
             }
         } else {
             width = Some(cells.len());
-            cols = (0..cells.len()).map(|_| Vec::with_capacity(values.rows.len())).collect();
+            cols = std::iter::repeat_with(|| Vec::with_capacity(values.rows.len())).take(cells.len()).collect();
         }
         for (c, arg) in cells.into_iter().enumerate() {
             if let Some(col) = cols.get_mut(c) {
@@ -157,7 +157,7 @@ fn bind_standalone(b: &mut Binder, values: &Values) -> Result<BoundValues> {
 
     let nrows = values.rows.len();
     let ncols = cols.len();
-    let mut rows: Vec<Vec<BoundExpr>> = (0..nrows).map(|_| Vec::with_capacity(ncols)).collect();
+    let mut rows: Vec<Vec<BoundExpr>> = std::iter::repeat_with(|| Vec::with_capacity(ncols)).take(nrows).collect();
     let mut types: Vec<TypeId> = Vec::with_capacity(ncols);
     for col in cols {
         let (exprs, ty) = coerce::coerce_to_common(b, col, "VALUES")?;

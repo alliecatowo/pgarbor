@@ -174,7 +174,8 @@ impl StatsStore {
         let key = (scope, rel);
         let mut combined = data.relations.get(&key).copied();
         for shard in self.shards.iter() {
-            if let Some(s) = lock(&shard.0).relations.remove(&key) {
+            let removed = lock(&shard.0).relations.remove(&key);
+            if let Some(s) = removed {
                 match &mut combined {
                     Some(dst) => merge_rel(dst, &s),
                     None => combined = Some(s),

@@ -104,7 +104,7 @@ pub(crate) fn run_branch(
         let mut stream = UnixStream::connect(&endpoint.unix_path)
             .map_err(|error| locked(format!("could not connect to serve control socket: {error}")))?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(300)))
+            .set_read_timeout(Some(std::time::Duration::from_mins(5)))
             .map_err(|error| CliError::failure(format!("could not set control socket timeout: {error}")))?;
         let request = serde_json::json!({"op": "branch", "request": forwarded});
         writeln!(stream, "{request}")

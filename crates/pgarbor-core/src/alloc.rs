@@ -539,10 +539,10 @@ fn first_free_relid(tree: &dyn KvRead) -> Result<Oid> {
 
 /// Largest row id stored under table `relid` in `tree`, or None. Without reverse iteration: binary
 /// search over the 64-bit row id space with probes `tree.scan(Included(key(relid, mid)),
-/// Excluded(key(relid+1, 0)))` testing whether ANY key >= mid exists (monotone predicate) — at most
-/// 64 probes of O(log n) pages. `relid == u32::MAX` → upper bound `Unbounded`.
+/// Excluded((relid+1).to_be_bytes()))` testing whether ANY key >= mid exists (monotone predicate) —
+/// at most 64 probes of O(log n) pages. `relid == u32::MAX` → upper bound `Unbounded`.
 pub fn max_rowid(tree: &dyn KvRead, relid: RelId) -> Result<Option<u64>> {
-    let upper_key = relid.checked_add(1).map(|r| row_key(r, 0));
+    let upper_key = relid.checked_add(1).map(RelId::to_be_bytes);
     // First key >= row_key(relid, x) within this relation, if any.
     let first_at_or_after = |x: u64| -> Result<Option<Vec<u8>>> {
         let lo = row_key(relid, x);
@@ -569,13 +569,14 @@ pub fn max_rowid(tree: &dyn KvRead, relid: RelId) -> Result<Option<u64>> {
             hi = mid - 1;
         }
     }
+    let prefix = relid.to_be_bytes();
     match first_at_or_after(lo)? {
-        Some(k) if k.len() >= 12 => {
+        Some(k) if k.len() >= 12 && k[..4] == prefix => {
             let mut b = [0u8; 8];
             b.copy_from_slice(&k[4..12]);
             Ok(Some(u64::from_be_bytes(b)))
         }
-        _ => Ok(Some(lo)),
+        _ => Ok(None),
     }
 }
 

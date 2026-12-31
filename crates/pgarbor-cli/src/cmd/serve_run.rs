@@ -33,7 +33,7 @@ pub(super) fn resolve_serve_opts(
     let mut max_connections = opts.max_connections;
     let mut reserved_connections: usize = 0;
     let mut explicit_superuser_reserved: Option<usize> = None;
-    let mut startup_timeout = std::time::Duration::from_secs(60);
+    let mut startup_timeout = std::time::Duration::from_mins(1);
     let mut max_prepared_transactions = opts.max_prepared_transactions;
     let mut replication_listen = opts.replication_listen.clone();
     let mut external_pid_file: Option<String> = None;

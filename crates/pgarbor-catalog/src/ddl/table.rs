@@ -270,7 +270,7 @@ impl<'a> CatalogTxn<'a> {
         // PG creates the sequences of serial and identity columns before the table (transformCreateStmt
         // queues their CREATE SEQUENCE ahead of CREATE TABLE), so their OIDs come first.
         let seq_count = spec.columns.iter().filter(|c| c.serial.is_some() || c.identity.is_some()).count();
-        let seq_oids: Vec<Oid> = (0..seq_count).map(|_| self.new_oid()).collect::<Result<_>>()?;
+        let seq_oids: Vec<Oid> = std::iter::repeat_with(|| self.new_oid()).take(seq_count).collect::<Result<_>>()?;
         let table_oid = self.new_oid()?;
         let rowtype = self.new_oid()?;
         let array_type = self.new_oid()?;

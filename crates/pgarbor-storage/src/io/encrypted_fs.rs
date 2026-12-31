@@ -59,7 +59,7 @@ impl fmt::Debug for EncryptedFile {
         f.debug_struct("EncryptedFile")
             .field("inner", &self.inner)
             .field("meta", &cached)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -86,7 +86,8 @@ impl EncryptedFile {
     }
 
     fn ensure_meta(&self, require_flag: bool) -> io::Result<DerivedFileState> {
-        if let Some(m) = self.meta.read().map_err(|_| meta_lock_err())?.clone() {
+        let cached = self.meta.read().map_err(|_| meta_lock_err())?.clone();
+        if let Some(m) = cached {
             return Ok(m);
         }
         let loaded = self.load_meta_from_inner(require_flag)?;

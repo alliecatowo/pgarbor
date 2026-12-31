@@ -124,7 +124,7 @@ impl Params {
 }
 
 fn whole(max_rows: Option<u64>) -> Option<usize> {
-    max_rows.map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    Some(usize::try_from(max_rows?).unwrap_or(usize::MAX))
 }
 
 fn active_mask_key(cx: &ExecContext) -> Option<(String, String)> {

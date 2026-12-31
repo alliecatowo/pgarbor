@@ -18,7 +18,8 @@ pub fn require(ctx: &mut Ctx, yes: bool, what: &str) -> CliResult<()> {
     let _ = write!(ctx.err, "pgarbor: {what}. Type 'yes' to continue: ");
     let _ = ctx.err.flush();
     let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
+    let read = std::io::stdin().lock().read_line(&mut line);
+    match read {
         Ok(_) if line.trim() == "yes" => Ok(()),
         _ => Err(CliError::refused("aborted")),
     }

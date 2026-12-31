@@ -285,7 +285,7 @@ impl Problem {
                     *tree = Tree::Where { input: Box::new(inner), quals: hoisted };
                 }
                 self.rename_entry_in_tree(st, tree, a, b)?;
-                self.dedup_tree_quals(st, tree, &mut Vec::new());
+                Self::dedup_tree_quals(st, tree, &mut Vec::new());
                 self.base = self.base.without(a);
                 if let Some(slot) = self.entries.get_mut(a as usize) {
                     *slot = None;

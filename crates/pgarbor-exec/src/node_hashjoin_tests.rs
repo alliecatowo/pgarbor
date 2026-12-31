@@ -6,7 +6,7 @@ use pgarbor_types::TypeId;
 use super::*;
 use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
 use crate::memtxn::MemTxn;
-use crate::runtime::Runtime;
+use crate::runtime::{Executor, Runtime};
 
 /// In-memory row source; `rescan` restarts it.
 struct VecSource {

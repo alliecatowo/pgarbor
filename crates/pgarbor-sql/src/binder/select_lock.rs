@@ -194,7 +194,8 @@ pub(super) fn bind_select_in_scope(
         // PG checks the locking clauses of the query before its aggregates.
         if let Some(lock) = locks.first() {
             let clause = locking::decode(b.table_layout.as_ref(), lock)?.0.clause();
-            check_lockable(&distinct, &group_by, having.is_some(), has_aggs, false, false, clause)?;
+            let flags = LockFlags { having: having.is_some(), has_aggs, has_windows: false, has_target_srfs: false };
+            check_lockable(&distinct, &group_by, flags, clause)?;
         }
         return Err(e);
     }
@@ -408,31 +409,41 @@ fn check_sub_selects_lockable(s: &BoundSelect, of: &[u32], clause: &str, in_view
 
 /// PG `CheckSelectLocking`: which SELECT features forbid `FOR UPDATE` / `FOR SHARE`.
 fn check_select_lockable(s: &BoundSelect, clause: &str) -> Result<()> {
-    let (having, srfs) = (s.having.is_some(), s.has_target_srfs);
-    check_lockable(&s.distinct, &s.group_by, having, s.has_aggs, s.has_windows, srfs, clause)
+    let flags = LockFlags {
+        having: s.having.is_some(),
+        has_aggs: s.has_aggs,
+        has_windows: s.has_windows,
+        has_target_srfs: s.has_target_srfs,
+    };
+    check_lockable(&s.distinct, &s.group_by, flags, clause)
+}
+
+#[derive(Clone, Copy)]
+struct LockFlags {
+    having: bool,
+    has_aggs: bool,
+    has_windows: bool,
+    has_target_srfs: bool,
 }
 
 /// [`check_select_lockable`] for a SELECT that is not complete yet.
 fn check_lockable(
     distinct: &DistinctSpec,
     group_by: &GroupBy,
-    having: bool,
-    has_aggs: bool,
-    has_windows: bool,
-    has_target_srfs: bool,
+    flags: LockFlags,
     clause: &str,
 ) -> Result<()> {
     let what = if !matches!(distinct, DistinctSpec::None) {
         "DISTINCT clause"
     } else if !group_by.exprs.is_empty() || group_by.sets.is_some() {
         "GROUP BY clause"
-    } else if having {
+    } else if flags.having {
         "HAVING clause"
-    } else if has_aggs {
+    } else if flags.has_aggs {
         "aggregate functions"
-    } else if has_windows {
+    } else if flags.has_windows {
         "window functions"
-    } else if has_target_srfs {
+    } else if flags.has_target_srfs {
         "set-returning functions in the target list"
     } else {
         return Ok(());

@@ -76,11 +76,13 @@ impl FileFormat {
 
     /// Detect format from a file path extension (case-insensitive).
     pub fn from_path(path: &str) -> Self {
-        let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".csv") { FileFormat::Csv }
-        else if lower.ends_with(".tsv") { FileFormat::Tsv }
-        else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") { FileFormat::Jsonl }
-        else if lower.ends_with(".parquet") { FileFormat::Parquet }
+        let Some(ext) = std::path::Path::new(path).extension() else {
+            return FileFormat::Unknown;
+        };
+        if ext.eq_ignore_ascii_case("csv") { FileFormat::Csv }
+        else if ext.eq_ignore_ascii_case("tsv") { FileFormat::Tsv }
+        else if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") { FileFormat::Jsonl }
+        else if ext.eq_ignore_ascii_case("parquet") { FileFormat::Parquet }
         else { FileFormat::Unknown }
     }
 }

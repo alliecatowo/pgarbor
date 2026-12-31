@@ -416,7 +416,13 @@ pub fn sql_value(ctx: &IoCtx, ty: TypeId, d: &Datum, escape: bool) -> Result<Str
     }
     let out = match d {
         Datum::Bool(b) => b.to_string(),
-        Datum::Bytea(bytes) if ctx.config.xml_binary_hex => bytes.iter().map(|b| format!("{b:02X}")).collect(),
+        Datum::Bytea(bytes) if ctx.config.xml_binary_hex => {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02X}"));
+            }
+            hex
+        }
         Datum::Bytea(bytes) => crate::bytea::base64_encode(bytes),
         Datum::Date(v) if *v == DATE_INFINITY || *v == DATE_NEG_INFINITY => return Err(infinite("date")),
         Datum::Timestamp(v) | Datum::TimestampTz(v) if *v == TIMESTAMP_INFINITY || *v == TIMESTAMP_NEG_INFINITY => {

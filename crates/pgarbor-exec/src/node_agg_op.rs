@@ -116,7 +116,7 @@ impl AggregateOp {
         let mut est_bytes: usize = 0;
         let mut peak_mem: usize = 0;
         let mut spill_mode = false;
-        let mut spills: Vec<Option<HashAggSpill>> = (0..self.sets.len()).map(|_| None).collect();
+        let mut spills: Vec<Option<HashAggSpill>> = std::iter::repeat_with(|| None).take(self.sets.len()).collect();
 
         loop {
             let next = if self.split == AggSplit::Final { None } else { self.input.next(ex)? };

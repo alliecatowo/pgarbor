@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::database::Database;
 
 /// Default interval between background online reclaim passes (60 seconds).
-pub const DEFAULT_RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_RECLAIM_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Configuration for [`Database::run_reclaim_pass`] and [`ReclaimWorker`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,7 +215,8 @@ impl ReclaimWorker {
             *stopped = true;
             drop(stopped);
             cv.notify_all();
-            if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = handle.join(); }
+            let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(handle) = handle { let _ = handle.join(); }
         }
     }
 }

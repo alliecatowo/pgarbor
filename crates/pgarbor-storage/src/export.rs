@@ -107,7 +107,7 @@ impl std::fmt::Debug for ExportBuilder {
             .field("final_path", &self.final_path)
             .field("tmp_path", &self.tmp_path)
             .field("next_page", &self.next_page)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

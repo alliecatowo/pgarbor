@@ -79,7 +79,7 @@ pub fn file_candidates(prefix: &str, entries: &[(String, bool)]) -> Vec<String> 
         .filter_map(|(name, is_folder)| {
             if *is_folder {
                 Some(format!("{folder}{name}/"))
-            } else if name.ends_with(".pga") {
+            } else if std::path::Path::new(name).extension().is_some_and(|e| e == "pga") {
                 Some(format!("{folder}{name}"))
             } else {
                 None

@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn candidate_requires_unique_valid_total_non_partial() {
-    assert_eq!(candidate_key_set(false, false, true, false, &[Some(1)]), None);
-    assert_eq!(candidate_key_set(true, true, true, false, &[Some(1)]), None);
-    assert_eq!(candidate_key_set(true, false, false, false, &[Some(1)]), None);
-    assert_eq!(candidate_key_set(true, false, true, true, &[Some(1)]), None);
-    assert_eq!(candidate_key_set(true, false, true, false, &[]), None);
+    assert_eq!(candidate_key_set(IndexFlags { unique: false, exclusion: false, valid: true, partial: false }, &[Some(1)]), None);
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: true, valid: true, partial: false }, &[Some(1)]), None);
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: false, partial: false }, &[Some(1)]), None);
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: true }, &[Some(1)]), None);
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: false }, &[]), None);
 }
 
 #[test]
@@ -20,8 +20,8 @@ fn an_expression_key_of_a_constraint_reads_the_whole_row() {
 
 #[test]
 fn expression_keys_leave_the_plain_set_alone() {
-    assert_eq!(candidate_key_set(true, false, true, false, &[Some(1), None]), Some(vec![1]));
-    assert_eq!(candidate_key_set(true, false, true, false, &[None]), Some(Vec::new()));
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: false }, &[Some(1), None]), Some(vec![1]));
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: false }, &[None]), Some(Vec::new()));
 }
 
 #[test]
@@ -36,8 +36,8 @@ fn inference_element_positions_move_into_the_query() {
 
 #[test]
 fn candidate_set_is_sorted_and_deduplicated() {
-    assert_eq!(candidate_key_set(true, false, true, false, &[Some(3), Some(1), Some(3)]), Some(vec![1, 3]));
-    assert_eq!(candidate_key_set(true, false, true, false, &[Some(2)]), Some(vec![2]));
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: false }, &[Some(3), Some(1), Some(3)]), Some(vec![1, 3]));
+    assert_eq!(candidate_key_set(IndexFlags { unique: true, exclusion: false, valid: true, partial: false }, &[Some(2)]), Some(vec![2]));
 }
 
 #[test]

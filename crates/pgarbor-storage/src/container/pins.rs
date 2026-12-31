@@ -99,7 +99,7 @@ pub struct PinTable {
 impl Default for PinTable {
     fn default() -> Self {
         let shards: Vec<Arc<PinShard>> =
-            (0..PIN_SHARDS).map(|_| Arc::new(PinShard::default())).collect();
+            std::iter::repeat_with(|| Arc::new(PinShard::default())).take(PIN_SHARDS).collect();
         PinTable { shards: Arc::from(shards) }
     }
 }

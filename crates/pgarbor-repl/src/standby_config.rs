@@ -88,7 +88,7 @@ impl std::fmt::Debug for StandbyConfig {
             .field("allow_full_copy", &self.allow_full_copy)
             .field("standby_id", &self.standby_id)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -102,7 +102,7 @@ impl StandbyConfig {
             auth: pgarbor_wire::AuthPolicy::Auto,
             max_connections: 100,
             allow_nonloopback: false,
-            reclaim_interval: std::time::Duration::from_secs(60),
+            reclaim_interval: std::time::Duration::from_mins(1),
             reclaim_grace: std::time::Duration::from_secs(DEFAULT_RECLAIM_GRACE_SECS),
             reclaim_report_only: false,
             reconnect_interval: std::time::Duration::from_millis(250),

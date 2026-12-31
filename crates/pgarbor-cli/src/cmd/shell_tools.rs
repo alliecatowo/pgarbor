@@ -407,13 +407,10 @@ pub enum ExportFormat {
 
 /// The format a file name asks for, by its extension (case does not matter).
 pub fn export_format(path: &str) -> Result<ExportFormat, String> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".csv") {
-        Ok(ExportFormat::Csv)
-    } else if lower.ends_with(".json") {
-        Ok(ExportFormat::Json)
-    } else {
-        Err(format!("\\export needs a file name ending in .csv or .json: \"{path}\""))
+    match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("csv") => Ok(ExportFormat::Csv),
+        Some(ext) if ext.eq_ignore_ascii_case("json") => Ok(ExportFormat::Json),
+        _ => Err(format!("\\export needs a file name ending in .csv or .json: \"{path}\"")),
     }
 }
 
@@ -466,7 +463,8 @@ fn confirm_overwrite(ctx: &mut Ctx, path: &str) -> CliResult<bool> {
     let _ = write!(ctx.err, "\"{path}\" exists. Type 'yes' to overwrite: ");
     let _ = ctx.err.flush();
     let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
+    let read = std::io::stdin().lock().read_line(&mut line);
+    match read {
         Ok(_) if line.trim() == "yes" => Ok(true),
         _ => Err(CliError::refused(format!("\"{path}\" not overwritten"))),
     }

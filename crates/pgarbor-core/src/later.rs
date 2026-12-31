@@ -31,11 +31,13 @@ type Changed = BTreeMap<RelId, Change>;
 
 /// The key ranges `[low, high)` of a relation: its rows or entries, and where moved rows are.
 pub(crate) fn relation_ranges(relid: RelId) -> [(Vec<u8>, Vec<u8>); 2] {
-    [relid.to_be_bytes().to_vec(), positions_key(relid)].map(|first| {
-        let mut end = if first.len() == 4 { [first.as_slice(), &[0xff; 9]].concat() } else { position_key(relid, u64::MAX) };
-        end.push(0);
-        (first, end)
-    })
+    let rel_end = match relid.checked_add(1) {
+        Some(next) => next.to_be_bytes().to_vec(),
+        None => [relid.to_be_bytes().as_slice(), &[0xff; 9], &[0]].concat(),
+    };
+    let mut pos_end = position_key(relid, u64::MAX);
+    pos_end.push(0);
+    [(relid.to_be_bytes().to_vec(), rel_end), (positions_key(relid), pos_end)]
 }
 
 /// The last storage change of a relation.
@@ -405,6 +407,17 @@ impl LaterCatalog {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn relation_ranges_bounds_adjacent_prefix_keys() {
+        let [(lo, hi), _] = relation_ranges(16384);
+        let long_key = [16384u32.to_be_bytes().as_slice(), &[0xff; 9], &[0x01, 0x00]].concat();
+        assert!(lo <= long_key && long_key < hi);
+        let next_4 = 16385u32.to_be_bytes().to_vec();
+        let next_5 = [16385u32.to_be_bytes().as_slice(), &[0x00]].concat();
+        assert!(next_4 >= hi);
+        assert!(next_5 >= hi);
+    }
 
     #[test]
     fn sharded_storage_changes_tracks_readers_kept_and_pruning() {

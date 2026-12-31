@@ -102,7 +102,7 @@ impl SyncAckHub {
                     ),
                 ));
             }
-            let remaining = deadline.map_or(Duration::from_secs(3600), |d| d.saturating_duration_since(now));
+            let remaining = deadline.map_or(Duration::from_hours(1), |d| d.saturating_duration_since(now));
             let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
             guard = next;
         }
@@ -194,7 +194,7 @@ impl SyncAckHub {
                     ),
                 ));
             }
-            let remaining = deadline.map_or(Duration::from_secs(3600), |d| d.saturating_duration_since(now));
+            let remaining = deadline.map_or(Duration::from_hours(1), |d| d.saturating_duration_since(now));
             let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
             guard = next;
         }

@@ -156,7 +156,13 @@ impl Conn {
                         }
                         let salt = take::<4>(&mut body)?;
                         let hex = |data: &[u8]| -> Result<String> {
-                            Ok(pgarbor_types::crypto::md5(data)?.iter().map(|b| format!("{b:02x}")).collect())
+                            use std::fmt::Write as _;
+                            let digest = pgarbor_types::crypto::md5(data)?;
+                            let mut out = String::with_capacity(digest.len() * 2);
+                            for b in digest {
+                                let _ = write!(out, "{b:02x}");
+                            }
+                            Ok(out)
                         };
                         let inner = hex(format!("{}{}", to.password, to.user).as_bytes())?;
                         let mut salted = inner.into_bytes();

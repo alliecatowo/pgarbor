@@ -323,13 +323,27 @@ fn check_arbiters_immediate(matched: &[&Index], target: &TargetTable) -> Result<
 fn inference_candidate_columns(idx: &Index, allow_partial: bool) -> Option<Vec<i16>> {
     let n = idx.n_key_columns as usize;
     let keys: Vec<Option<i16>> = idx.keys.iter().take(n).map(|k| k.column).collect();
-    candidate_key_set(idx.unique, idx.exclusion, idx.valid, idx.predicate.is_some() && !allow_partial, &keys)
+    let flags = IndexFlags {
+        unique: idx.unique,
+        exclusion: idx.exclusion,
+        valid: idx.valid,
+        partial: idx.predicate.is_some() && !allow_partial,
+    };
+    candidate_key_set(flags, &keys)
+}
+
+#[derive(Clone, Copy)]
+struct IndexFlags {
+    unique: bool,
+    exclusion: bool,
+    valid: bool,
+    partial: bool,
 }
 
 /// Core of [`inference_candidate_columns`]: only unique, non-exclusion, valid, non-partial indexes
 /// qualify (PG plancat.c `infer_arbiter_indexes`). `None` entries are expression keys.
-fn candidate_key_set(unique: bool, exclusion: bool, valid: bool, partial: bool, keys: &[Option<i16>]) -> Option<Vec<i16>> {
-    if !unique || exclusion || !valid || partial || keys.is_empty() {
+fn candidate_key_set(flags: IndexFlags, keys: &[Option<i16>]) -> Option<Vec<i16>> {
+    if !flags.unique || flags.exclusion || !flags.valid || flags.partial || keys.is_empty() {
         return None;
     }
     let mut cols: Vec<i16> = keys.iter().flatten().copied().collect();

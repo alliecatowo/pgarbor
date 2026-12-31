@@ -246,7 +246,7 @@ impl ServerConfig {
             max_connections: 100,
             reserved_connections: 0,
             superuser_reserved_connections: 0,
-            startup_timeout: Duration::from_secs(60),
+            startup_timeout: Duration::from_mins(1),
             idle_poll: Duration::from_millis(DEFAULT_IDLE_POLL_MS),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             unix_socket_mode: 0o700,

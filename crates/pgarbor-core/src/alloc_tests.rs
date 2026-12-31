@@ -45,12 +45,39 @@ fn a_new_relation_takes_no_oid_with_data() {
 #[test]
 fn max_rowid_extremes() {
     let mut kv = MemKv::default();
+    assert_eq!(max_rowid(&kv, u32::MAX).unwrap(), None);
+    put(&mut kv, u32::MAX, 42);
+    assert_eq!(max_rowid(&kv, u32::MAX).unwrap(), Some(42));
     put(&mut kv, u32::MAX, 0);
-    assert_eq!(max_rowid(&kv, u32::MAX).unwrap(), Some(0));
+    assert_eq!(max_rowid(&kv, u32::MAX).unwrap(), Some(42));
     put(&mut kv, u32::MAX, u64::MAX);
     assert_eq!(max_rowid(&kv, u32::MAX).unwrap(), Some(u64::MAX));
     put(&mut kv, 20000, 1000);
     assert_eq!(max_rowid(&kv, 20000).unwrap(), Some(1000));
+}
+
+#[test]
+fn max_rowid_ignores_short_neighbor_keys() {
+    let next = 16385u32.to_be_bytes();
+    let mut kv = MemKv::default();
+    // (a) 4-byte key [16385 BE]
+    kv.put(&next, b"a").unwrap();
+    assert_eq!(max_rowid(&kv, 16384).unwrap(), None);
+    // (b) 5-byte BRIN metadata key [16385 BE, 0x00]
+    let mut brin = next.to_vec();
+    brin.push(0x00);
+    kv.put(&brin, b"b").unwrap();
+    assert_eq!(max_rowid(&kv, 16384).unwrap(), None);
+    // (c) 7-byte unique NULL key [16385 BE, 0x00, 0x00, 0x00]
+    let mut uniq_null = next.to_vec();
+    uniq_null.extend_from_slice(&[0x00, 0x00, 0x00]);
+    kv.put(&uniq_null, b"c").unwrap();
+    assert_eq!(max_rowid(&kv, 16384).unwrap(), None);
+
+    // Non-empty relid = 16384 with rowids 0, 5 plus the same short neighbor keys on 16385.
+    put(&mut kv, 16384, 0);
+    put(&mut kv, 16384, 5);
+    assert_eq!(max_rowid(&kv, 16384).unwrap(), Some(5));
 }
 
 #[test]

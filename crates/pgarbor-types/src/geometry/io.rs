@@ -340,7 +340,7 @@ impl Binary<'_> {
                 format!("invalid number of points in external \"{type_name}\" value"),
             ));
         }
-        (0..n).map(|_| self.point()).collect()
+        std::iter::repeat_with(|| self.point()).take(n as usize).collect()
     }
 }
 

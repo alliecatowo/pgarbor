@@ -13,7 +13,7 @@ pub fn databases_in(dir: &Path) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.path().is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".pga") && name.len() > ".pga".len())
+        .filter(|name| Path::new(name).extension().is_some_and(|e| e == "pga"))
         .collect();
     names.sort();
     names

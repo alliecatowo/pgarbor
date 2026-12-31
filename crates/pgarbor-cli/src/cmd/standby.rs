@@ -87,7 +87,7 @@ pub fn run(ctx: &mut Ctx, args: &StandbyArgs) -> CliResult<Exit> {
     cfg.allow_full_copy = args.allow_full_copy;
 
     let node = StandbyNode::start(cfg).map_err(CliError::from)?;
-    if let Err(err) = node.wait_ready(Duration::from_secs(60)) {
+    if let Err(err) = node.wait_ready(Duration::from_mins(1)) {
         node.shutdown();
         return Err(CliError::from(err));
     }

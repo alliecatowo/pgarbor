@@ -332,7 +332,8 @@ impl StandbyNode {
         let deadline = Instant::now() + timeout;
         let mut ready = self.shared.ready.lock().unwrap_or_else(|e| e.into_inner());
         while !*ready {
-            if let Some(err) = self.shared.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let fatal = self.shared.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(err) = fatal {
                 return Err(err);
             }
             if self.shared.stop.load(Ordering::Acquire) {
@@ -345,7 +346,8 @@ impl StandbyNode {
             let (next, _) = self.shared.ready_cv.wait_timeout(ready, deadline - now).unwrap_or_else(|e| e.into_inner());
             ready = next;
         }
-        if let Some(err) = self.shared.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let fatal = self.shared.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(err) = fatal {
             return Err(err);
         }
         Ok(())
@@ -468,13 +470,16 @@ impl StandbyNode {
 
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(h) = self.follower_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let follower = self.follower_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = follower {
             let _ = h.join();
         }
-        if let Some(h) = self.reclaim_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let reclaim = self.reclaim_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = reclaim {
             let _ = h.join();
         }
-        if let Some(srv) = self.shared.read_server.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let read_server = self.shared.read_server.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(srv) = read_server {
             srv.shutdown();
         }
         // Drop sidecar lock last so `promote` cannot race teardown.

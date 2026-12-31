@@ -86,7 +86,7 @@ impl RowMaker<'_> {
                 triggers: Vec::new(),
                 ..key.clone()
             };
-            row.triggers = (0..row.trigger_count()).map(|_| (self.alloc)()).collect::<Result<_>>()?;
+            row.triggers = std::iter::repeat_with(|| (self.alloc)()).take(row.trigger_count()).collect::<Result<_>>()?;
             self.made.push(row.clone());
             self.referenced_rows(&row, base, None)?;
         }
@@ -116,7 +116,7 @@ pub(crate) fn upgrade(version: CatalogVersion, snap: CatalogSnapshot) -> Result<
     let mut changed = maker.made;
     for key in keys {
         if key.triggers.is_empty() && key.trigger_count() > 0 {
-            let triggers = (0..key.trigger_count()).map(|_| alloc()).collect::<Result<_>>()?;
+            let triggers = std::iter::repeat_with(&mut alloc).take(key.trigger_count()).collect::<Result<_>>()?;
             changed.push(Constraint { triggers, ..key.clone() });
         }
     }

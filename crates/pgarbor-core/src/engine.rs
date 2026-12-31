@@ -91,7 +91,7 @@ impl std::fmt::Debug for Checkpointer {
             .field("running", &self.running.load(Ordering::Acquire))
             .field("start_ms", &self.start_ms.load(Ordering::Acquire))
             .field("config", &self.config.load())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

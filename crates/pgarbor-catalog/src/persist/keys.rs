@@ -139,7 +139,11 @@ pub fn bootstrap_key() -> Vec<u8> {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    let mut out = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{x:02x}"));
+    }
+    out
 }
 
 #[cfg(test)]

@@ -265,7 +265,13 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
             let (start, start_line) = (i, line); i += 2;
             loop {
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' { if bytes.get(i + 1) == Some(&b'\n') { line += 1; } i = (i + 2).min(bytes.len()); }
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
+                            if ch == '\n' { line += 1; }
+                            i += ch.len_utf8();
+                        }
+                    }
                     else if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
                     else { if bytes[i] == b'\n' { line += 1; } i += 1; }
                 }

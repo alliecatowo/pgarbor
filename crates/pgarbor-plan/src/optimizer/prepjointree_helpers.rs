@@ -82,7 +82,7 @@ impl Problem {
         }
     }
 
-    pub(super) fn dedup_tree_quals(&self, _st: &PlannerState, tree: &mut Tree, seen: &mut Vec<ExprKind>) {
+    pub(super) fn dedup_tree_quals(_st: &PlannerState, tree: &mut Tree, seen: &mut Vec<ExprKind>) {
         match tree {
             Tree::Entry(_) => {}
             Tree::Where { input, quals } => {
@@ -97,12 +97,12 @@ impl Problem {
                     }
                     keep
                 });
-                self.dedup_tree_quals(_st, input, seen);
+                Self::dedup_tree_quals(_st, input, seen);
             }
             Tree::Join { kind, left, right, quals, .. } => {
                 if *kind == Kind::Inner {
-                    self.dedup_tree_quals(_st, left, seen);
-                    self.dedup_tree_quals(_st, right, seen);
+                    Self::dedup_tree_quals(_st, left, seen);
+                    Self::dedup_tree_quals(_st, right, seen);
                     quals.retain(|q| {
                         if is_volatile(q) {
                             return true;
@@ -115,8 +115,8 @@ impl Problem {
                         keep
                     });
                 } else {
-                    self.dedup_tree_quals(_st, left, &mut Vec::new());
-                    self.dedup_tree_quals(_st, right, &mut Vec::new());
+                    Self::dedup_tree_quals(_st, left, &mut Vec::new());
+                    Self::dedup_tree_quals(_st, right, &mut Vec::new());
                 }
             }
         }

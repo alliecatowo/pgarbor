@@ -55,7 +55,7 @@ impl std::fmt::Debug for WalGroupCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WalGroupCommit")
             .field("wal_durable_seq", &self.wal_durable_seq.load(Ordering::Relaxed))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

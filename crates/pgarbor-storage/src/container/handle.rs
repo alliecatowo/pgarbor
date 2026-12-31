@@ -156,7 +156,7 @@ impl std::fmt::Debug for ContainerInner {
             .field("spill_threshold", &self.spill_threshold)
             .field("recovery", &self.recovery)
             .field("has_pending", &self.has_pending.load(Ordering::Relaxed))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
