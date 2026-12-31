@@ -451,7 +451,7 @@ impl ModifyTableOp {
         let root = self.target.table.oid;
         match old {
             Some((_, source)) if self.op == ModifyOp::Update => {
-                check_moved_system(ex, root, source, table, self.returning_routed_system, self.returning_routed_old_system)?
+                check_moved_system(ex, root, source, table, self.returning_routed_system, self.returning_routed_old_system)?;
             }
             _ if self.returning_routed_system => check_routed_system(ex, root, table)?,
             _ => {}

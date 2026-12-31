@@ -444,7 +444,7 @@ pub(super) fn func_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
 fn aggr_arg(cx: &mut Cx<'_>) -> Result<OperateFunctionArg> {
     let pos = pos_here(cx);
     let a = func_arg(cx)?;
-    if matches!(a.mode, Some(ArgMode::Out) | Some(ArgMode::InOut)) {
+    if matches!(a.mode, Some(ArgMode::Out | ArgMode::InOut)) {
         let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot have output arguments");
         return Err(match pos {
             Some(p) => e.with_position(p),

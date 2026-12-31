@@ -165,7 +165,7 @@ pub(super) fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts:
                     // options among GiST classes; btree, hash and GIN classes have none, and
                     // neither does the GiST tsquery_ops class.
                     let no_opt_am = match using.as_deref() {
-                        None | Some("BTREE") | Some("HASH") | Some("GIN") => true,
+                        None | Some("BTREE" | "HASH" | "GIN") => true,
                         Some("GIST") => !(tsvector_gist || ext_gist),
                         _ => false,
                     };

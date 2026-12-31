@@ -551,7 +551,7 @@ impl Clauses {
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
                     if !from_join && n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
                 {
-                    projection.extend(self_columns(b)?)
+                    projection.extend(self_columns(b)?);
                 }
                 _ => projection.push(item),
             }

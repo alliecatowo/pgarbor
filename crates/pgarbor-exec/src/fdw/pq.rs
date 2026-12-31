@@ -415,7 +415,7 @@ impl Conn {
                 Ok(0) => return Err(broken("server closed the connection unexpectedly")),
                 Ok(n) => data = data.get(n..).unwrap_or_default(),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    check()?
+                    check()?;
                 }
                 Err(e) => return Err(broken(&e.to_string())),
             }

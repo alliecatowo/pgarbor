@@ -323,7 +323,7 @@ pub(super) fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<
                             // `(VALUES ...) x` is a sub-select in PostgreSQL.
                             RangeKind::Relation { .. } | RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Computed { .. } => {}
                         }
-                        of.push(idx as u32 + 1)
+                        of.push(idx as u32 + 1);
                     }
                     None if join_aliases.contains(&name) => return Err(refused("a join")),
                     None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),

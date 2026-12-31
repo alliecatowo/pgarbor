@@ -241,7 +241,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
                 match &x.kind {
                     ExprKind::FuncCall(f) => called.push(f.func),
                     ExprKind::Const(Datum::Oid(relation)) if x.ty.oid == pgarbor_types::oids::REGCLASS => {
-                        named.push(*relation)
+                        named.push(*relation);
                     }
                     _ => {}
                 }

@@ -328,7 +328,7 @@ pub(super) fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, Re
                 )))
             }
         },
-        Some(ClassRef::Index(oid)) | Some(ClassRef::SystemIndex(oid)) => {
+        Some(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) => {
             Some((oid, RelKind::Index))
         }
         Some(ClassRef::Sequence(oid)) => Some((oid, RelKind::Sequence)),

@@ -70,8 +70,10 @@ pub fn bind_create_type(
             }
             Ok(BoundStatement::CreateComposite(CreateCompositeSpec { namespace, name: type_name, owner, attributes: cols }))
         }
-        Some(UserDefinedTypeRepresentation::Range { .. })
-        | Some(UserDefinedTypeRepresentation::SqlDefinition { .. })
+        Some(
+            UserDefinedTypeRepresentation::Range { .. }
+            | UserDefinedTypeRepresentation::SqlDefinition { .. },
+        )
         | None => Err(PgError::internal("binder: bind_create_type called for another form of CREATE TYPE")),
     }
 }

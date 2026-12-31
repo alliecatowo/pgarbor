@@ -227,7 +227,7 @@ fn row_function_args(f: &Function) -> Option<Vec<Expr>> {
                 match arg {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e.clone()),
                     FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) => {
-                        out.push(Expr::QualifiedWildcard(name.clone(), AttachedToken::empty()))
+                        out.push(Expr::QualifiedWildcard(name.clone(), AttachedToken::empty()));
                     }
                     _ => return None,
                 }

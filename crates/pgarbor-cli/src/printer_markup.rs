@@ -378,7 +378,7 @@ fn format_numeric_locale(value: &str) -> String {
         return value.to_string();
     }
     let (sign, rest) = match value.as_bytes().first() {
-        Some(b'-') | Some(b'+') => value.split_at(1),
+        Some(b'-' | b'+') => value.split_at(1),
         _ => ("", value),
     };
     let int_len = rest.bytes().take_while(u8::is_ascii_digit).count();

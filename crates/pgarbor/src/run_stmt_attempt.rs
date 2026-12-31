@@ -392,29 +392,29 @@ impl Session {
         match &statement {
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
-                self.prevent_in_transaction_block("CLUSTER")?
+                self.prevent_in_transaction_block("CLUSTER")?;
             }
             // A partitioned table is clustered one partition per transaction.
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } => {
                 let env = self.refresh_env()?;
                 let kind = targets.first().and_then(|t| env.snapshot().relation(*t)).map(|r| r.kind);
                 if kind == Some(pgarbor_catalog::model::RelKind::PartitionedTable) {
-                    self.prevent_in_transaction_block("CLUSTER")?
+                    self.prevent_in_transaction_block("CLUSTER")?;
                 }
             }
             BoundStatement::Vacuum(v) if v.vacuum => {
-                self.prevent_in_transaction_block("VACUUM")?
+                self.prevent_in_transaction_block("VACUUM")?;
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently { .. }, .. } => {
-                self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
+                self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?;
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command)
                 | MaintenanceKind::ReindexNotOwner { command, .. }, .. } => {
-                self.prevent_in_transaction_block(command)?
+                self.prevent_in_transaction_block(command)?;
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently, .. }, .. } => {
                 let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
-                self.prevent_in_transaction_block(command)?
+                self.prevent_in_transaction_block(command)?;
             }
             BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets, .. } => {
                 let env = self.refresh_env()?;
@@ -423,16 +423,16 @@ impl Session {
                 })?;
             }
             BoundStatement::CreateIndex(spec) if spec.concurrently => {
-                self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?
+                self.prevent_in_transaction_block("CREATE INDEX CONCURRENTLY")?;
             }
             BoundStatement::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
                 pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) => {
-                self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?
+                self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?;
             }
             BoundStatement::Ext(ext) => {
                 let env = self.refresh_env()?;
                 if let Some(command) = pgarbor_exec::ddl_ext::subscription_outside_block(&env, ext) {
-                    self.prevent_in_transaction_block(command)?
+                    self.prevent_in_transaction_block(command)?;
                 }
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
@@ -440,7 +440,7 @@ impl Session {
             BoundStatement::CreateTablespace(_) => self.prevent_in_transaction_block("CREATE TABLESPACE")?,
             BoundStatement::DropTablespace { .. } => self.prevent_in_transaction_block("DROP TABLESPACE")?,
             BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
-                self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
+                self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?;
             }
             _ => {}
         }

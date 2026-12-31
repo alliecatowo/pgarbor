@@ -384,9 +384,10 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
             match symbol {
                 "seg_contains" => boolean(contains(&a, &b)),
                 "seg_contained" => boolean(contains(&b, &a)),
-                "seg_overlap" => boolean(
-                    (a.upper >= b.upper && a.lower <= b.upper) || (b.upper >= a.upper && b.lower <= a.upper),
-                ),
+                "seg_overlap" => {
+                    let contains_point = |x: &Seg, pt: f32| x.upper >= pt && x.lower <= pt;
+                    boolean(contains_point(&a, b.upper) || contains_point(&b, a.upper))
+                }
                 "seg_over_left" => boolean(a.upper <= b.upper),
                 "seg_over_right" => boolean(a.lower >= b.lower),
                 "seg_left" => boolean(a.upper < b.lower),

@@ -447,7 +447,7 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
                 let n = plain_name(id);
                 let n = super::expr_sqljson::column_name(b, f)
                     .or_else(|| super::expr_xml::column_name(b, f))
-                    .unwrap_or_else(|| n.split('\0').next().unwrap_or_default().to_string());
+                    .unwrap_or(n);
                 // PG parses TRIM(x) as the function btrim.
                 if n == "trim" {
                     named("btrim")

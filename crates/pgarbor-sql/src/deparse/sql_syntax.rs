@@ -35,14 +35,14 @@ pub(super) fn call(ctx: &DeparseCtx, f: &FuncCallExpr, out: &mut String) -> Resu
         }
         ("overlay", [a, b, c]) => write(ctx, out, &[("OVERLAY(", a), (" PLACING ", b), (" FROM ", c)], ")")?,
         ("overlay", [a, b, c, d]) => {
-            write(ctx, out, &[("OVERLAY(", a), (" PLACING ", b), (" FROM ", c), (" FOR ", d)], ")")?
+            write(ctx, out, &[("OVERLAY(", a), (" PLACING ", b), (" FROM ", c), (" FOR ", d)], ")")?;
         }
         ("position", [haystack, needle]) => {
-            write(ctx, out, &[("POSITION((", needle), (") IN (", haystack)], "))")?
+            write(ctx, out, &[("POSITION((", needle), (") IN (", haystack)], "))")?;
         }
         ("substring", [a, b]) if b.ty.oid != oids::TEXT => write(ctx, out, &[("SUBSTRING(", a), (" FROM ", b)], ")")?,
         ("substring", [a, b, c]) if c.ty.oid == oids::TEXT => {
-            write(ctx, out, &[("SUBSTRING(", a), (" SIMILAR ", b), (" ESCAPE ", c)], ")")?
+            write(ctx, out, &[("SUBSTRING(", a), (" SIMILAR ", b), (" ESCAPE ", c)], ")")?;
         }
         ("substring", [a, b, c]) => write(ctx, out, &[("SUBSTRING(", a), (" FROM ", b), (" FOR ", c)], ")")?,
         (name @ ("btrim" | "ltrim" | "rtrim"), [source, rest @ ..]) => {
@@ -57,7 +57,7 @@ pub(super) fn call(ctx: &DeparseCtx, f: &FuncCallExpr, out: &mut String) -> Resu
             write(ctx, out, &[(" FROM ", source)], ")")?;
         }
         ("overlaps", [a, b, c, d]) => {
-            write(ctx, out, &[("((", a), (", ", b), (") OVERLAPS (", c), (", ", d)], "))")?
+            write(ctx, out, &[("((", a), (", ", b), (") OVERLAPS (", c), (", ", d)], "))")?;
         }
         _ => return Ok(false),
     }

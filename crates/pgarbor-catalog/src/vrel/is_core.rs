@@ -275,7 +275,7 @@ impl<'a> Session<'a> {
             return Ok(ti.elem != 0 && ti.len == -1);
         }
         match self.snap.user_type(oid) {
-            Some(UserTypeRef::TypeArray(_)) | Some(UserTypeRef::RowTypeArray(_)) => Ok(true),
+            Some(UserTypeRef::TypeArray(_) | UserTypeRef::RowTypeArray(_)) => Ok(true),
             Some(UserTypeRef::RowType(_)) => Ok(false),
             Some(UserTypeRef::Type(_)) => match self.snap.type_obj(oid).map(|t| &t.def) {
                 Some(TypeDef::Domain { base, .. }) => self.is_array_type(base.oid),

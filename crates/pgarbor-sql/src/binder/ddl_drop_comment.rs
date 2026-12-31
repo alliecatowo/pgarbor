@@ -142,7 +142,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
     let found = env.lookup_class(schema, table).map_err(|e| at(e, pos))?;
     let oid = match found {
         Some(ClassRef::Relation(oid)) => oid,
-        Some(ClassRef::Index(_)) | Some(ClassRef::SystemIndex(_)) => {
+        Some(ClassRef::Index(_) | ClassRef::SystemIndex(_)) => {
             let what = format!("cannot set comment on relation \"{table}\"");
             return Err(at(errors::operation_not_supported_for(&what, "indexes"), pos));
         }

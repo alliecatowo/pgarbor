@@ -378,7 +378,7 @@ fn parse_cycle_array_body(tokens: &[Tok], i: usize, depth: usize) -> Option<usiz
 
 fn cycle_const_binop_end(tokens: &[Tok], i: usize) -> Option<usize> {
     match tokens.get(i)?.kind {
-        TokKind::Other('+') | TokKind::Other('-') | TokKind::Other('*') | TokKind::Other('/') | TokKind::Other('%') => Some(i + 1),
+        TokKind::Other('+' | '-' | '*' | '/' | '%') => Some(i + 1),
         TokKind::Other('|') if tokens.get(i + 1).is_some_and(|t| is_other_char(t, '|')) => Some(i + 2),
         _ => None,
     }
@@ -429,7 +429,7 @@ fn parse_cycle_const_expr(tokens: &[Tok], i: usize, depth: usize) -> Option<usiz
             }
             j + 1
         }
-        TokKind::Other('+') | TokKind::Other('-') if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen) => {
+        TokKind::Other('+' | '-') if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen) => {
             if depth == MAX_CYCLE_CONST_DEPTH {
                 return None;
             }
@@ -442,7 +442,7 @@ fn parse_cycle_const_expr(tokens: &[Tok], i: usize, depth: usize) -> Option<usiz
             }
             j + 1
         }
-        TokKind::Other('+') | TokKind::Other('-') | TokKind::Dot => parse_cycle_number(tokens, i)?,
+        TokKind::Other('+' | '-') | TokKind::Dot => parse_cycle_number(tokens, i)?,
         TokKind::Other(c) if c.is_ascii_digit() => parse_cycle_number(tokens, i)?,
         _ => return None,
     };

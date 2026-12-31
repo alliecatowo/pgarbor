@@ -373,7 +373,7 @@ fn populate_recordset_one(
     for item in &items {
         match item {
             Node::Object { members, .. } => {
-                rows.push(Datum::Record(populate_row(ctx, row_ty, &fields, base, members)?))
+                rows.push(Datum::Record(populate_row(ctx, row_ty, &fields, base, members)?));
             }
             _ => return Err(bad_arg(format!("argument of {name} must be an array of objects"))),
         }

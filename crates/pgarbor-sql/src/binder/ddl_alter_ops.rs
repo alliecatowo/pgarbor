@@ -36,7 +36,7 @@ fn replica_setting(
         ReplicaIdentity::Index(id) => {
             let idx_name = b.ident(id);
             match b.env.lookup_class(None, &idx_name)? {
-                Some(ClassRef::Index(oid)) | Some(ClassRef::SystemIndex(oid)) => {
+                Some(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) => {
                     ReplicaIdentitySetting::UsingIndex(oid)
                 }
                 _ => {

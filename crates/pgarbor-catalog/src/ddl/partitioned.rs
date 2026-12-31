@@ -471,11 +471,12 @@ impl<'a> CatalogTxn<'a> {
             if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                 continue;
             }
+            let (parent_oid, parent_table) = (key.oid, key.table);
             let mut copies: Vec<_> = snap
                 .data()
                 .constraints
                 .values()
-                .filter(|c| c.parent == key.oid && c.table != key.table)
+                .filter(|c| c.parent == parent_oid && c.table != parent_table)
                 .collect();
             copies.sort_unstable_by_key(|c| c.oid);
             for copy in copies {

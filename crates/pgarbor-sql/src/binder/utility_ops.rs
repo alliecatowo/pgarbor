@@ -263,7 +263,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
                 };
                 return Err(PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{shown}\" does not exist")));
             }
-            Some(ClassRef::Index(_)) | Some(ClassRef::SystemIndex(_)) => {
+            Some(ClassRef::Index(_) | ClassRef::SystemIndex(_)) => {
                 return Err(not_lockable(&qn.name, "indexes"));
             }
             Some(ClassRef::Sequence(_)) => return Err(not_lockable(&qn.name, "sequences")),
@@ -560,7 +560,7 @@ pub(super) fn index_oid(b: &mut Binder, name: &ObjectName) -> Result<Oid> {
     check_database(b, &qn)?;
     let env: &CatalogEnv = b.env;
     match env.resolve_class(qn.schema.as_deref(), &qn.name) {
-        Ok(ClassRef::Index(oid)) | Ok(ClassRef::SystemIndex(oid)) => {
+        Ok(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) => {
             const PG_CLASS: Oid = 1259;
             let snap = env.snapshot();
             // The system catalogs have one owner: any of them stands for the table of a system index.

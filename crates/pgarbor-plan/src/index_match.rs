@@ -609,7 +609,8 @@ pub(super) fn index_ordering(
                 BoundExpr::column(0, rt, attnum, super::col_type(table, idx0)).collated(k.entry_collation)
             }
             (None, Some(expr)) => {
-                let is_key = |s: &BoundExpr| s.ty == expr.ty && s.collation == k.entry_collation && strip_collate(s) == strip_collate(expr);
+                let entry_coll = k.entry_collation;
+                let is_key = |s: &BoundExpr| s.ty == expr.ty && s.collation == entry_coll && strip_collate(s) == strip_collate(expr);
                 let Some(w) = wanted.iter().zip(simplified).find(|(_, s)| is_key(s)).map(|(w, _)| w) else { break };
                 w.expr.clone()
             }

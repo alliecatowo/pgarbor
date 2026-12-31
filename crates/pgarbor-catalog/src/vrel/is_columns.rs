@@ -384,10 +384,10 @@ impl<'a> Cx<'a> {
     /// Owner of a type OID (builtin types: the bootstrap superuser).
     fn type_owner(&self, oid: Oid) -> Oid {
         match self.snap.user_type(oid) {
-            Some(UserTypeRef::Type(o)) | Some(UserTypeRef::TypeArray(o)) => {
+            Some(UserTypeRef::Type(o) | UserTypeRef::TypeArray(o)) => {
                 self.snap.type_obj(o).map(|t| t.owner).unwrap_or(BOOTSTRAP_SUPERUSER)
             }
-            Some(UserTypeRef::RowType(r)) | Some(UserTypeRef::RowTypeArray(r)) => {
+            Some(UserTypeRef::RowType(r) | UserTypeRef::RowTypeArray(r)) => {
                 self.snap.relation(r).map(|r| r.owner).unwrap_or(BOOTSTRAP_SUPERUSER)
             }
             None => BOOTSTRAP_SUPERUSER,

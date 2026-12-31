@@ -197,10 +197,12 @@ impl Validator<'_> {
             // A class may use any positive number.
             self.check_strategy(&o, i16::MAX);
             if o.purpose != b's' {
+                // PG `gistvalidate`: ordering ops require a distance proc registered on (op.lefttype, op.lefttype).
+                let left = o.lefttype;
                 let distance = self
                     .procs
                     .iter()
-                    .any(|p| p.lefttype == o.lefttype && p.righttype == o.lefttype && p.procnum == DISTANCE);
+                    .any(|p| p.procnum == DISTANCE && p.lefttype == left && p.righttype == left);
                 if !distance {
                     self.invalid_ordering(&o, "unsupported ORDER BY specification");
                 }

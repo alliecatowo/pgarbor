@@ -292,12 +292,13 @@ fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<RlsWrapperInfo<'_>> {
 fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[BoundExpr], locking: &[LockingClause]) -> Result<bool> {
     let entry = |rt: u32| (rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i));
     let (Some(x), Some(y)) = (entry(a), entry(b)) else { return Ok(false) };
-    let (Some((oid, only, check_as_x, rls_x, lock_x)), Some((oid_y, only_y, check_as_y, rls_y, lock_y))) =
+    let (Some((oid_x, only_x, check_as_x, rls_x, lock_x)), Some((oid_y, only_y, check_as_y, rls_y, lock_y))) =
         (relation_or_rls_wrapper(x), relation_or_rls_wrapper(y))
     else {
         return Ok(false);
     };
-    if (oid, only) != (oid_y, only_y)
+    if oid_x != oid_y
+        || only_x != only_y
         || check_as_x != check_as_y
         || rls_x != rls_y
         || lock_x != lock_y
@@ -305,6 +306,7 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     {
         return Ok(false);
     }
+    let (oid, only) = (oid_x, only_x);
     let snapshot = st.ctx.env.snapshot();
     let plain = snapshot.relation(oid).is_some_and(|r| r.kind == RelKind::Table);
     if oid < pgarbor_common::FIRST_NORMAL_OID || !plain || !only && !snapshot.inheritance_children(oid).is_empty() {

@@ -119,7 +119,8 @@ impl<'a> CatalogTxn<'a> {
 
     /// The pg_constraint row (`contype` 't') of a constraint trigger, which shares its name.
     fn create_trigger_constraint(&mut self, rel: &Relation, t: &Trigger) -> Result<Oid> {
-        let taken = self.data().constraints.values().any(|c| c.table == rel.oid && c.name == t.name);
+        let rel_oid = rel.oid;
+        let taken = self.data().constraints.values().any(|c| c.table == rel_oid && c.name == t.name);
         if taken {
             // PG has no friendlier check: the unique index on pg_constraint reports the clash.
             return Err(PgError::new(

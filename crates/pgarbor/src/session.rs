@@ -296,7 +296,7 @@ impl Session {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        stack::deep(|| self.shutdown_deep())
+        stack::deep(|| self.shutdown_deep());
     }
 
     fn shutdown_deep(&mut self) {

@@ -37,16 +37,14 @@ pub fn read_backup_manifest(
     r.read_exact(&mut hdr_buf)?;
     let header = decode_backup_header(&hdr_buf)?;
     let (meta, sb) = read_meta_and_sb::<BackupManifestMeta>(&mut r, path)?;
-    if meta.kind != header.kind
+    let header_mismatch = meta.kind != header.kind
         || meta.page_generation != header.page_generation
         || meta.base_page_count != header.base_page_count
         || meta.target_page_count != header.target_page_count
-        || meta.base_commit_seq != header.base_commit_seq
-        || sb.page_size != header.page_size
-        || sb.page_count != header.target_page_count
-        || sb.commit_seq.0 != meta.commit_seq
-        || sb.db_uuid != meta.db_uuid
-    {
+        || meta.base_commit_seq != header.base_commit_seq;
+    let sb_mismatch = (sb.page_size, sb.page_count, sb.commit_seq.0, sb.db_uuid)
+        != (header.page_size, header.target_page_count, meta.commit_seq, meta.db_uuid);
+    if header_mismatch || sb_mismatch {
         return Err(error::corrupt(format!(
             "backup manifest header/metadata mismatch in \"{}\"",
             path.display()
@@ -69,16 +67,14 @@ pub fn read_archive_manifest(
     r.read_exact(&mut hdr_buf)?;
     let header = decode_archive_header(&hdr_buf)?;
     let (meta, sb) = read_meta_and_sb::<ArchiveSegmentMeta>(&mut r, path)?;
-    if meta.page_generation != header.page_generation
+    let header_mismatch = meta.page_generation != header.page_generation
         || meta.from_commit_seq != header.from_commit_seq
         || meta.to_commit_seq != header.to_commit_seq
         || meta.from_page_count != header.from_page_count
-        || meta.to_page_count != header.to_page_count
-        || sb.page_size != header.page_size
-        || sb.page_count != header.to_page_count
-        || sb.commit_seq.0 != meta.to_commit_seq
-        || sb.db_uuid != meta.db_uuid
-    {
+        || meta.to_page_count != header.to_page_count;
+    let sb_mismatch = (sb.page_size, sb.page_count, sb.commit_seq.0, sb.db_uuid)
+        != (header.page_size, header.to_page_count, meta.to_commit_seq, meta.db_uuid);
+    if header_mismatch || sb_mismatch {
         return Err(error::corrupt(format!(
             "archive segment header/metadata mismatch in \"{}\"",
             path.display()

@@ -82,8 +82,8 @@ impl Geo {
             (Geo::Line { a, .. }, 0) => Datum::Float8(*a),
             (Geo::Line { b, .. }, 1) => Datum::Float8(*b),
             (Geo::Line { c, .. }, 2) => Datum::Float8(*c),
-            (Geo::Lseg([p, _]), 0) | (Geo::Box(GeoBox { high: p, .. }), 0) => point(p),
-            (Geo::Lseg([_, p]), 1) | (Geo::Box(GeoBox { low: p, .. }), 1) => point(p),
+            (Geo::Lseg([p, _]) | Geo::Box(GeoBox { high: p, .. }), 0) => point(p),
+            (Geo::Lseg([_, p]) | Geo::Box(GeoBox { low: p, .. }), 1) => point(p),
             _ => Datum::Null,
         }
     }
@@ -101,8 +101,8 @@ impl Geo {
             (shape, _, Datum::Geo(new)) => {
                 let Geo::Point(new) = new.as_ref() else { return false };
                 let end = match (shape, index) {
-                    (Geo::Lseg([p, _]), 0) | (Geo::Box(GeoBox { high: p, .. }), 0) => p,
-                    (Geo::Lseg([_, p]), 1) | (Geo::Box(GeoBox { low: p, .. }), 1) => p,
+                    (Geo::Lseg([p, _]) | Geo::Box(GeoBox { high: p, .. }), 0) => p,
+                    (Geo::Lseg([_, p]) | Geo::Box(GeoBox { low: p, .. }), 1) => p,
                     _ => return false,
                 };
                 *end = *new;

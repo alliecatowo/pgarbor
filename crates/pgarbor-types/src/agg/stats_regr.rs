@@ -148,7 +148,9 @@ impl AggState for RegrStats {
                 } else if syy == 0.0 {
                     Some(1.0)
                 } else {
-                    Some((sxy * sxy) / (sxx * syy))
+                    let num = sxy * sxy;
+                    let denom = sxx * syy;
+                    Some(num / denom)
                 }
             }
             RegrFn::Slope => (n >= 1.0 && sxx != 0.0).then(|| sxy / sxx),

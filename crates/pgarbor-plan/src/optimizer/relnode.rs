@@ -321,7 +321,9 @@ impl PlannerInfo {
             if !rinfo.required.within(joinrelids) || result.contains(id) {
                 continue;
             }
-            if (rinfo.has_clone || rinfo.is_clone) && (!rinfo.required.within(both_input_relids) || rinfo.incompatible.meets(both_input_relids)) {
+            let has_missing_required = !rinfo.required.within(both_input_relids);
+            let is_incompatible = rinfo.incompatible.meets(both_input_relids);
+            if (rinfo.has_clone || rinfo.is_clone) && (has_missing_required || is_incompatible) {
                 continue;
             }
             result.push(*id);

@@ -193,7 +193,7 @@ impl PlanNode {
             | NodeKind::Aggregate(_)
             | NodeKind::Distinct(_)
             | NodeKind::Limit(_) => {
-                self.children().into_iter().for_each(|c| c.driving_scans(found))
+                self.children().into_iter().for_each(|c| c.driving_scans(found));
             }
             _ => {}
         }

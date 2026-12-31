@@ -255,7 +255,7 @@ fn pathway_steps(
         // An anonymous record's typmod names its field types, which its output needs.
         CastPathway::ViaIo => {
             let from = if from.oid == oids::RECORD { from } else { TypeId::of(from.oid) };
-            steps.push(CastStep::ViaIo { from, to: TypeId::of(to.oid) })
+            steps.push(CastStep::ViaIo { from, to: TypeId::of(to.oid) });
         }
         CastPathway::RecordCoerce => steps.push(CastStep::RecordCoerce { to: TypeId::of(to.oid) }),
         CastPathway::ArrayCoerce(inner) => {

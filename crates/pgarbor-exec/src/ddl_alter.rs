@@ -298,7 +298,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             match stored_setting(cx, change, has_settings)? {
                 (Some(guc), value) => run_plain(cx, |d| d.set_database_config(name, &guc, value.as_deref()))?,
                 (None, _) => {
-                    run_plain(cx, |d| d.reset_database_config_all(name, |setting| settings.check_reset(setting).is_ok()))?
+                    run_plain(cx, |d| d.reset_database_config_all(name, |setting| settings.check_reset(setting).is_ok()))?;
                 }
             }
         }

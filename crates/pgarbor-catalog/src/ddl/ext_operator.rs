@@ -75,7 +75,7 @@ fn parse_bool_word(s: &str) -> Option<bool> {
 pub fn def_string(d: &DefItem) -> Result<String> {
     match &d.value {
         None => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("{} requires a parameter", d.name))),
-        Some(DefVal::Str(s)) | Some(DefVal::Number(s)) => Ok(s.clone()),
+        Some(DefVal::Str(s) | DefVal::Number(s)) => Ok(s.clone()),
         Some(DefVal::Type { tn, qname, .. }) => Ok(match qname {
             Some(q) => q.display(),
             None => tn.name.clone(),

@@ -181,7 +181,8 @@ impl AggState for FloatAvg {
         let mut sxx = self.sxx;
         if self.n > 0 {
             let tmp = v * n - sx;
-            sxx += tmp * tmp / (n * prev_n);
+            let denom = n * prev_n;
+            sxx += tmp * tmp / denom;
             if sx.is_infinite() || sxx.is_infinite() {
                 if !self.sx.is_infinite() && !v.is_infinite() {
                     return Err(float_overflow());
