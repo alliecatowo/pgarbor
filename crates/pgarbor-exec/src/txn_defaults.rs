@@ -29,9 +29,6 @@ pub enum LatestRead {
 /// transactions with their bytes (core `Txn::begin_free_slots`).
 pub type FreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
 
-/// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
-/// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
-// CONTRACT
 /// Callback for zero-allocation raw key/value range visitors.
 pub type RawVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
 

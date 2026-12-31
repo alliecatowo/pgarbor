@@ -62,7 +62,7 @@ pub(super) fn ivfflat_insert_elem(
     let is_bit = info.metric.is_bit();
     // Idempotent replace if already indexed.
     ivfflat_delete_id(ex, idx_oid, rowid)?;
-    let encoded = elem.encode_bytes();
+    let encoded = elem.encode_bytes()?;
     let Some(mut meta) = load_ivfflat_meta(ex, idx_oid)? else {
         let meta = IvfflatMeta {
             lists: info.lists as u32,
@@ -289,11 +289,11 @@ pub(super) fn ivfflat_build_from_rows(
     }
 
     for (i, c) in centroids.iter().enumerate() {
-        ex.txn().put(&centroid_key(idx_oid, i as u32), &c.encode_bytes())?;
+        ex.txn().put(&centroid_key(idx_oid, i as u32), &c.encode_bytes()?)?;
     }
     for (i, &(rowid, ref v)) in rows.iter().enumerate() {
         let list_id = assign[i];
-        ex.txn().put(&list_entry_key(idx_oid, list_id, rowid), &v.encode_bytes())?;
+        ex.txn().put(&list_entry_key(idx_oid, list_id, rowid), &v.encode_bytes()?)?;
         ex.txn().put(&rev_key(idx_oid, rowid), &list_id.to_be_bytes())?;
     }
     let meta = IvfflatMeta {

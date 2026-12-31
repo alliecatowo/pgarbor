@@ -103,8 +103,8 @@ pub(super) struct HnswNode {
 }
 
 impl HnswNode {
-    pub(super) fn encode(&self) -> Vec<u8> {
-        let payload = self.elem.encode_bytes();
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        let payload = self.elem.encode_bytes()?;
         let mut buf = Vec::with_capacity(4 + payload.len() + 4 + self.neighbors.len() * 16);
         buf.extend_from_slice(&self.level.to_le_bytes());
         buf.extend_from_slice(&payload);
@@ -115,7 +115,7 @@ impl HnswNode {
                 buf.extend_from_slice(&id.to_le_bytes());
             }
         }
-        buf
+        Ok(buf)
     }
 
     pub(super) fn decode(buf: &[u8], is_bit: bool) -> Result<Self> {
@@ -264,7 +264,7 @@ pub(super) fn load_hnsw_node(ex: &mut Executor, idx_oid: Oid, rowid: u64, is_bit
 }
 
 pub(super) fn save_hnsw_node(ex: &mut Executor, idx_oid: Oid, rowid: u64, node: &HnswNode) -> Result<()> {
-    ex.txn().put(&node_key_stack(idx_oid, rowid), &node.encode())
+    ex.txn().put(&node_key_stack(idx_oid, rowid), &node.encode()?)
 }
 
 pub(super) fn extract_row_elem(ex: &mut Executor, idx: &IndexDesc, metric: VectorMetric, row: &[Datum]) -> Result<Option<Elem>> {
