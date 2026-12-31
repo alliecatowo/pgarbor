@@ -191,6 +191,37 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await click("Refresh");
   await expect(page.getByText("2 active app connections")).toBeVisible();
   await click("Delete staging");
+  const confirmation = page.getByRole("dialog", { name: "Delete staging?" });
+  await expect(confirmation).toContainText("All branches · Read only");
+  await expect(confirmation).toContainText("review · Can save");
+  expect(
+    await confirmation.evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+  ).toBe(true);
+  const pending = page.waitForEvent("download");
+  await click("Download saved database");
+  expect((await pending).suggestedFilename()).toBe("staging.pga");
+  await click("Cancel");
+  await click("Delete staging");
+  await expect(confirmation).toContainText("All branches · Read only");
+  const preview = (
+    await (await api.get("/api/free/previews", { headers })).json()
+  ).previews[0];
+  const grants = "/api/free/previews/access?id=" + preview.id;
+  const keys = (await (await api.get(grants, { headers })).json()).keys;
+  const revoked = await api.delete(grants, {
+    headers,
+    data: { id: keys.find((k) => !k.writable).id },
+  });
+  expect(revoked.status()).toBe(204);
+  await click("Delete preview");
+  await expect(confirmation).toContainText("Preview or access changed");
+  await expect(
+    confirmation.getByRole("button", { name: "Delete preview" }),
+  ).toHaveCount(0);
+  await click("Review again");
+  await expect(confirmation).toContainText("review · Can save");
+  await expect(confirmation).not.toContainText("All branches · Read only");
+  await click("Delete preview");
   await expect(page.getByText("0 of 2 active")).toBeVisible();
   expect((await call(temporary)).status).toBe(401);
   expect((await call(staging)).status).toBe(401);

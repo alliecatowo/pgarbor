@@ -17,6 +17,7 @@ import {
 import { sampleUsage, usage, recordResponse } from "./usage.mjs";
 import { imports } from "./imports.mjs";
 import { plan } from "./plans.mjs";
+import { previewRemoval } from "./preview-removal.mjs";
 import { backupPreview, previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { savedQueries } from "./saved-queries.mjs";
@@ -320,6 +321,8 @@ async function handle(request, env, attribute, ctx) {
     return usage(env.DB, owner);
   if (path === "/previews/imports" && request.method === "GET")
     return imports(env.DB, owner);
+  if (path === "/previews/removal")
+    return previewRemoval(request, env.DB, owner);
   if (path === "/previews/backup") return backupPreview(request, env, owner);
   if (path === "/previews/history") return previews(request, env, owner, true);
   if (path === "/previews") return previews(request, env, owner);

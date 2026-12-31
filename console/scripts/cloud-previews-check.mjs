@@ -300,6 +300,10 @@ try {
     );
   }
   await click("Delete checkout");
+  await click("Cancel");
+  await expect(open).toBeVisible();
+  await click("Delete checkout");
+  await click("Delete preview");
   await expect(open).toHaveCount(0);
   expect((await list()).length).toBe(0);
   expect(

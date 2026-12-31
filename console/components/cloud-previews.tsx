@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { useEffect, useState, useImperativeHandle, type Ref } from "react";
-import {
-  Copy,
-  Download,
-  GitPullRequest,
-  RefreshCw,
-  Trash2,
-} from "lucide-react";
+import { Copy, Download, GitPullRequest, RefreshCw } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -15,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import { RemovePreview } from "./remove-preview";
 import { MigrationReceipt, type Receipt } from "./migration-receipt";
 import TokenAccess from "./token-access";
 import { checkCommand } from "@/lib/preview-check";
@@ -120,14 +115,12 @@ export function CloudPreviews({
       lock(false);
     }
   }
-  async function update(item?: Preview, name?: string) {
-    const historical = !item && source !== null;
+  async function create(name: string) {
+    const historical = source !== null;
     const res = await fetch(historical ? path + "/history" : path, {
-      method: item ? "DELETE" : "POST",
-      headers: headers(item?.revision ?? revision),
-      body: JSON.stringify(
-        item ? { id: item.id } : historical ? { name, source } : { name },
-      ),
+      method: "POST",
+      headers: headers(revision),
+      body: JSON.stringify(historical ? { name, source } : { name }),
     });
     if (!res.ok)
       throw Error(
@@ -137,8 +130,8 @@ export function CloudPreviews({
             ? "Choose a name starting with a letter or number. The pr- prefix is reserved."
             : "Check for a duplicate name or changed save. Reopen Projects and retry.",
       );
-    pick(item ? "" : (await res.json()).id);
-    if (!item) choose(null);
+    pick((await res.json()).id);
+    choose(null);
     set(undefined);
     reload((n) => n + 1);
   }
@@ -306,24 +299,22 @@ export function CloudPreviews({
                       : "Copy check command"}
                   </Button>
                 )}
-                <Button
-                  size="icon"
-                  aria-label={"Delete " + previewLabel(p)}
-                  variant="ghost"
+                <RemovePreview
+                  id={p.id}
+                  label={previewLabel(p)}
+                  revision={p.revision}
+                  headers={headers(p.revision)}
+                  pr={!!p.repository}
+                  receipt={!!p.receipt}
                   disabled={busy}
-                  onClick={() => {
-                    if (
-                      confirm(
-                        "Permanently delete " +
-                          previewLabel(p) +
-                          " and all its changes? Connected apps will lose access.",
-                      )
-                    )
-                      void perform(() => update(p));
+                  download={() => download(p)}
+                  removed={() => {
+                    pick("");
+                    set(undefined);
+                    fail("");
+                    reload((n) => n + 1);
                   }}
-                >
-                  <Trash2 />
-                </Button>
+                />
               </div>
               {p.receipt && (
                 <MigrationReceipt
@@ -349,7 +340,7 @@ export function CloudPreviews({
               onSubmit={(e) => {
                 e.preventDefault();
                 const name = String(new FormData(e.currentTarget).get("name"));
-                void perform(() => update(undefined, name));
+                void perform(() => create(name));
               }}
             >
               <label className="grid gap-2 text-sm font-medium">

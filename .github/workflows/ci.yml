@@ -782,6 +782,7 @@ jobs:
           node scripts/team-policy-check.mjs
           node scripts/metrics-policy-check.mjs
           node scripts/preview-policy-check.mjs
+          node scripts/preview-removal-check.mjs
           node scripts/cloud-sso-check.mjs
           node free/prepare-sql.mjs
           node scripts/compute-check.mjs
