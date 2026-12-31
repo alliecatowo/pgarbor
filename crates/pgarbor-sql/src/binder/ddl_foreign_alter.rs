@@ -105,7 +105,7 @@ fn bind_mixed_inner(
     let is_add = |op: &AlterTableOperation| {
         matches!(op, AlterTableOperation::AddColumn { .. } | AlterTableOperation::AddConstraint { .. })
     };
-    let added = b.table_layout.take().unwrap_or_default().elements;
+    let added = b.table_layout.as_mut().map(|l| std::mem::take(&mut l.elements)).unwrap_or_default();
     let index_clauses = added
         .iter()
         .flat_map(|e| &e.clauses)
@@ -124,7 +124,7 @@ fn bind_mixed_inner(
                 if is_add(op) {
                     ev.added = added.next();
                 }
-                if let Some(action) = disallowed_action(kind, op) {
+                if let Some(action) = disallowed_action(b.table_layout.as_ref(), kind, op) {
                     let real_kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k);
                     return Err(errors::alter_action_not_supported(action, &qn.name, kind_plural(real_kind)));
                 }

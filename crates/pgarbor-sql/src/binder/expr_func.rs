@@ -284,7 +284,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             return Ok(cast);
         }
     // PG names a function it cannot resolve the way the call did, schema included.
-    let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
+    let shown = schema.map_or_else(|| name.clone(), |s| format!("{s}.{name}"));
     let resolved = match resolve_with(b, &cands, &shown, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {

@@ -1,60 +1,22 @@
 //! ALTER COLUMN expression, identity, storage, options, CLUSTER, INHERIT, and OF TYPE rewrites.
 
 use super::*;
+use crate::table_layout::{AlterOpEntry, AlterOpMarker, IdentityAlterItem};
 
-/// Marker names of the calls that stand for `ALTER COLUMN c SET EXPRESSION AS (e)` and
-/// `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]` (PG 17+). sqlparser 0.63 has neither subcommand, so
-/// [`mark_expression_alters`] rewrites them into `SET DEFAULT <marker>(..)`, and the binder
-/// (`ddl_alter`) recognizes the marker name. Like [`VARIADIC_MARKER`], each holds a NUL, which
-/// PostgreSQL identifiers cannot contain.
-pub const SET_EXPRESSION_MARKER: &str = "\0pgarbor set expression";
-pub const DROP_EXPRESSION_MARKER: &str = "\0pgarbor drop expression";
-pub const DROP_EXPRESSION_IF_EXISTS_MARKER: &str = "\0pgarbor drop expression if exists";
-/// Markers of `ALTER COLUMN c DROP IDENTITY [IF EXISTS]`, rewritten like the expression subcommands.
-pub const DROP_IDENTITY_MARKER: &str = "\0pgarbor drop identity";
-pub const DROP_IDENTITY_IF_EXISTS_MARKER: &str = "\0pgarbor drop identity if exists";
-/// Marker of the call that stands for `ALTER COLUMN c SET STATISTICS n` (`n` is the sole argument).
-/// sqlparser 0.63 has no statistics subcommand; [`expression_alter_at`] rewrites it like the
-/// expression subcommands, and the binder (`ddl_alter`) reads the integer argument.
-pub const SET_STATISTICS_MARKER: &str = "\0pgarbor set statistics";
-/// Marker of the call that stands for `ALTER COLUMN c SET STORAGE {PLAIN|EXTERNAL|EXTENDED|MAIN}`; the
-/// one argument is the storage mode as a string literal (sqlparser 0.63 has no storage subcommand).
-pub const SET_STORAGE_MARKER: &str = "\0pgarbor set storage";
-/// Marker of the call that stands for `ALTER COLUMN c SET COMPRESSION method`.
-pub const SET_COMPRESSION_MARKER: &str = "\0pgarbor set compression";
-/// Marker of the call that stands for the identity items of `ALTER COLUMN c SET GENERATED ...`,
-/// `SET <sequence option>` and `RESTART [WITH n]` (PG `alter_identity_column_option_list`). Its
-/// arguments are one call per item, named [`IDENTITY_OPTION_PREFIX`] plus the item key (see
-/// [`identity_alter_at`]); the binder (`ddl_alter`) reads them. sqlparser 0.63 has no such clause.
-pub const IDENTITY_ALTER_MARKER: &str = "\0pgarbor alter identity";
-/// Prefix of the item calls inside [`IDENTITY_ALTER_MARKER`]: `<prefix><key>(value?)`.
-pub const IDENTITY_OPTION_PREFIX: &str = "\0pgarbor identity ";
-/// `ALTER COLUMN c SET (..)` / `RESET (..)`: the arguments are the option items as strings.
-pub const SET_COLUMN_OPTIONS_MARKER: &str = "\0pgarbor alter options";
-pub const RESET_COLUMN_OPTIONS_MARKER: &str = "\0pgarbor alter reset options";
-/// `CLUSTER ON index` / `SET WITHOUT CLUSTER` inside a subcommand list, written as `VALIDATE CONSTRAINT
-/// "<marker>"`; for the former `q` or `u` (the name was quoted or not) and the index name follow.
-pub const CLUSTER_MARKER: &str = "\0pgarbor cluster";
+/// Placeholder identifier emitted for `ALTER TABLE` subcommands that `sqlparser` cannot represent
+/// directly. The binder recognizes it only when its exact [`Span`] appears in
+/// `TableLayout::alter_ops`, so user SQL with the same spelling cannot collide.
+pub(super) const ALTER_PLACEHOLDER: &str = "pgarbor_alter_op";
 
-/// `[NO] INHERIT parent` inside a subcommand list, written the same way; `i` (inherit) or `n` (no
-/// inherit) and the parent's name follow.
-pub const INHERIT_MARKER: &str = "\0pgarbor inherit";
-
-/// `OF type` (the type's name follows) and `NOT OF` (nothing follows), written the same way.
-pub const OF_TYPE_MARKER: &str = "\0pgarbor of type:";
-
-/// `SET WITHOUT OIDS`, written the same way.
-pub const WITHOUT_OIDS_MARKER: &str = "\0pgarbor without oids";
-
-/// `VALIDATE CONSTRAINT "<marker>"`, which stands for a subcommand sqlparser lacks.
-pub(super) fn marked_subcommand(marker: &str, span: Span) -> Vec<TokenWithSpan> {
+/// `VALIDATE CONSTRAINT "<placeholder>"`, which stands for a subcommand sqlparser lacks.
+pub(super) fn marked_subcommand(span: Span) -> Vec<TokenWithSpan> {
     let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
     vec![
         TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
         space(),
         TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
         space(),
-        alter_marker(marker, span),
+        alter_marker(ALTER_PLACEHOLDER, span),
     ]
 }
 
@@ -108,7 +70,7 @@ pub(super) fn ends_subcommand(toks: &[TokenWithSpan], last: usize) -> bool {
 }
 
 /// `OF type`, `NOT OF` or `SET WITHOUT OIDS` as a whole subcommand starting at token `i`.
-pub(super) fn of_type_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+pub(super) fn of_type_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)> {
     let word = |k: usize, w: &str| toks.get(k).and_then(|t| bare_word(&t.token)).as_deref() == Some(w);
     if !(word(i, "OF") || word(i, "NOT") || word(i, "SET")) || !starts_subcommand(toks, i) {
         return None;
@@ -116,15 +78,16 @@ pub(super) fn of_type_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usiz
     let next = next_significant(toks, i + 1)?;
     let (last, marker) = if word(i, "OF") {
         let (last, name) = subcommand_name(toks, next)?;
-        (last, format!("{OF_TYPE_MARKER}{name}"))
+        (last, AlterOpMarker::OfType(Some(name)))
     } else if word(i, "NOT") && word(next, "OF") {
-        (next, OF_TYPE_MARKER.to_string())
+        (next, AlterOpMarker::OfType(None))
     } else if word(i, "SET") && word(next, "WITHOUT") {
-        (next_significant(toks, next + 1).filter(|&k| word(k, "OIDS"))?, WITHOUT_OIDS_MARKER.to_string())
+        (next_significant(toks, next + 1).filter(|&k| word(k, "OIDS"))?, AlterOpMarker::WithoutOids)
     } else {
         return None;
     };
-    ends_subcommand(toks, last).then(|| (last, marked_subcommand(&marker, toks[i].span)))
+    let span = toks[i].span;
+    ends_subcommand(toks, last).then(|| (last, marked_subcommand(span), AlterOpEntry { span, marker }))
 }
 
 pub(super) fn alter_marker(name: &str, span: Span) -> TokenWithSpan {
@@ -132,7 +95,7 @@ pub(super) fn alter_marker(name: &str, span: Span) -> TokenWithSpan {
 }
 
 /// `ALTER [COLUMN] c {SET | RESET} (..)` with `ALTER` at token `i` (see [`expression_alter_at`]).
-pub(super) fn column_options_at(toks: &[TokenWithSpan], i: usize, src: &SourceMap) -> Result<Option<(usize, Vec<TokenWithSpan>)>> {
+pub(super) fn column_options_at(toks: &[TokenWithSpan], i: usize, src: &SourceMap) -> Result<Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)>> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let head = || -> Option<(usize, usize, usize)> {
         if !word(i, "ALTER") {
@@ -166,47 +129,30 @@ pub(super) fn column_options_at(toks: &[TokenWithSpan], i: usize, src: &SourceMa
     let mut out = toks[i..verb].to_vec();
     out.push(TokenWithSpan::new(Token::make_keyword("SET"), span));
     out.push(TokenWithSpan::new(Token::make_keyword("DEFAULT"), span));
-    out.push(alter_marker(if reset { RESET_COLUMN_OPTIONS_MARKER } else { SET_COLUMN_OPTIONS_MARKER }, span));
-    out.push(TokenWithSpan::new(Token::LParen, span));
-    for (n, item) in items.into_iter().enumerate() {
-        if n > 0 {
-            out.push(TokenWithSpan::new(Token::Comma, span));
-        }
-        out.push(TokenWithSpan::new(Token::SingleQuotedString(item), span));
-    }
-    out.push(TokenWithSpan::new(Token::RParen, span));
-    Ok(Some((close, out)))
+    out.push(alter_marker(ALTER_PLACEHOLDER, span));
+    Ok(Some((close, out, AlterOpEntry { span, marker: AlterOpMarker::ColumnOptions { reset, items } })))
 }
 
 /// `CLUSTER ON index` or `SET WITHOUT CLUSTER` starting at token `i`.
-pub(super) fn cluster_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+pub(super) fn cluster_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let first = next_significant(toks, i + 1)?;
-    let (last, name) = if word(i, "CLUSTER") && word(first, "ON") {
+    let (last, marker) = if word(i, "CLUSTER") && word(first, "ON") {
         let index = next_significant(toks, first + 1)?;
         let Token::Word(w) = &toks[index].token else { return None };
-        let quoted = if w.quote_style.is_some() { 'q' } else { 'u' };
-        (index, format!("{CLUSTER_MARKER}{quoted}{}", w.value))
+        (index, AlterOpMarker::Cluster(Some((w.value.clone(), w.quote_style.is_some()))))
     } else if word(i, "SET") && word(first, "WITHOUT") {
         let cluster = next_significant(toks, first + 1).filter(|&k| word(k, "CLUSTER"))?;
-        (cluster, CLUSTER_MARKER.to_string())
+        (cluster, AlterOpMarker::Cluster(None))
     } else {
         return None;
     };
     let span = toks[i].span;
-    let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
-    let out = vec![
-        TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
-        space(),
-        TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
-        space(),
-        alter_marker(&name, span),
-    ];
-    Some((last, out))
+    Some((last, marked_subcommand(span), AlterOpEntry { span, marker }))
 }
 
 /// `[NO] INHERIT parent` as a whole subcommand of a list, starting at token `i`.
-pub(super) fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+pub(super) fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)> {
     let word = |k: usize, w: &str| toks.get(k).and_then(|t| bare_word(&t.token)).as_deref() == Some(w);
     let no = word(i, "NO");
     let keyword = if no { next_significant(toks, i + 1)? } else { i };
@@ -217,28 +163,34 @@ pub(super) fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usiz
         return None;
     }
     let (last, parent) = subcommand_name(toks, next_significant(toks, keyword + 1)?)?;
-    let marker = format!("{INHERIT_MARKER}{}{parent}", if no { 'n' } else { 'i' });
-    Some((last, marked_subcommand(&marker, toks[i].span)))
+    let span = toks[i].span;
+    Some((last, marked_subcommand(span), AlterOpEntry { span, marker: AlterOpMarker::Inherit { inherit: !no, parent } }))
 }
 
-/// Rewrite the expression subcommands of `ALTER TABLE` (see the marker constants) into
-/// `SET DEFAULT <marker>(e)` and `SET DEFAULT <marker>()`. Every other statement is unchanged.
-pub(super) fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// Rewrite the expression subcommands of `ALTER TABLE` into placeholder tokens backed by typed
+/// [`AlterOpEntry`] records. Every other statement is unchanged.
+pub(super) fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Vec<TokenWithSpan>, Vec<AlterOpEntry>)> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(2).collect();
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
-        return Ok(toks.to_vec());
+        return Ok((toks.to_vec(), Vec::new()));
     }
     let toks = &crate::added_column_options::mark(toks, src)?;
     let mut out = Vec::with_capacity(toks.len());
+    let mut entries = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         let marked = match column_options_at(toks, i, src)? {
             Some(marked) => Some(marked),
-            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| inherit_alter_at(toks, i)).or_else(|| of_type_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
+            None => expression_alter_at(toks, i)
+                .or_else(|| cluster_alter_at(toks, i))
+                .or_else(|| inherit_alter_at(toks, i))
+                .or_else(|| of_type_alter_at(toks, i))
+                .or_else(|| identity_alter_at(toks, i)),
         };
         match marked {
-            Some((last, replacement)) => {
+            Some((last, replacement, entry)) => {
                 out.extend(replacement);
+                entries.push(entry);
                 i = last + 1;
             }
             None => {
@@ -247,14 +199,28 @@ pub(super) fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) ->
             }
         }
     }
-    Ok(out)
+    Ok((out, entries))
 }
 
-/// For `ALTER [COLUMN] c SET EXPRESSION AS`, `ALTER [COLUMN] c DROP EXPRESSION [IF EXISTS]` or
-/// `ALTER [COLUMN] c SET STATISTICS n` with `ALTER` at token `i`: the index of the last token the
-/// rewrite replaces, and the replacement. The parenthesized expression after `AS` (and the number
-/// of `SET STATISTICS`) stays in the token stream.
-pub(super) fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+fn signed_number_text(toks: &[TokenWithSpan], first: usize, last: usize) -> String {
+    let mut s = String::new();
+    if first != last {
+        match toks[first].token {
+            Token::Minus => s.push('-'),
+            Token::Plus => s.push('+'),
+            _ => {}
+        }
+    }
+    if let Token::Number(n, _) = &toks[last].token {
+        s.push_str(n);
+    }
+    s
+}
+
+/// For `ALTER [COLUMN] c SET EXPRESSION AS`, `ALTER [COLUMN] c DROP EXPRESSION [IF EXISTS]`,
+/// `DROP IDENTITY [IF EXISTS]`, `SET STATISTICS n`, `SET STORAGE mode`, or `SET COMPRESSION method`
+/// with `ALTER` at token `i`: the last token replaced, the replacement tokens, and the typed entry.
+pub(super) fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     if !word(i, "ALTER") {
         return None;
@@ -269,32 +235,26 @@ pub(super) fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(u
     let verb = next_significant(toks, j + 1)?;
     let object = next_significant(toks, verb + 1)?;
     let span = toks[verb].span;
-    let marker = |name: &str| TokenWithSpan::new(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span);
     // `ALTER [COLUMN] c ` stays; only the subcommand from the verb on is rewritten.
-    let prefixed = |rest: Vec<TokenWithSpan>| -> Vec<TokenWithSpan> {
+    let prefixed = |marker: AlterOpMarker| -> (Vec<TokenWithSpan>, AlterOpEntry) {
         let mut out: Vec<TokenWithSpan> = toks[i..verb].to_vec();
-        out.extend(rest);
-        out
+        out.push(TokenWithSpan::new(Token::make_keyword("SET"), span));
+        out.push(TokenWithSpan::new(Token::make_keyword("DEFAULT"), span));
+        out.push(alter_marker(ALTER_PLACEHOLDER, span));
+        (out, AlterOpEntry { span, marker })
     };
     if word(verb, "SET") && word(object, "STATISTICS") {
-        // `SET STATISTICS SignedIconst`: an optional sign, then the number. Both stay in the call.
+        // `SET STATISTICS SignedIconst`: an optional sign, then the number.
         let first = next_significant(toks, object + 1)?;
         let last = if matches!(toks[first].token, Token::Minus) { next_significant(toks, first + 1)? } else { first };
         if !matches!(toks[last].token, Token::Number(_, _)) {
             return None;
         }
-        let mut replacement = vec![
-            TokenWithSpan::new(Token::make_keyword("SET"), span),
-            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
-            marker(SET_STATISTICS_MARKER),
-            TokenWithSpan::new(Token::LParen, span),
-        ];
-        replacement.extend(toks[first..=last].iter().cloned());
-        replacement.push(TokenWithSpan::new(Token::RParen, span));
-        return Some((last, prefixed(replacement)));
+        let (replacement, entry) = prefixed(AlterOpMarker::SetStatistics(signed_number_text(toks, first, last)));
+        return Some((last, replacement, entry));
     }
     if word(verb, "SET") && word(object, "STORAGE") {
-        // `SET STORAGE mode`: only the four storage words are rewritten; anything else stays a syntax error.
+        // `SET STORAGE mode`: only the five storage words are rewritten; anything else stays a syntax error.
         let mode = next_significant(toks, object + 1)?;
         let name = match &toks[mode].token {
             Token::Word(w) => w.value.to_ascii_lowercase(),
@@ -303,15 +263,8 @@ pub(super) fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(u
         if !matches!(name.as_str(), "plain" | "external" | "extended" | "main" | "default") {
             return None;
         }
-        let replacement = vec![
-            TokenWithSpan::new(Token::make_keyword("SET"), span),
-            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
-            marker(SET_STORAGE_MARKER),
-            TokenWithSpan::new(Token::LParen, span),
-            TokenWithSpan::new(Token::SingleQuotedString(name), span),
-            TokenWithSpan::new(Token::RParen, span),
-        ];
-        return Some((mode, prefixed(replacement)));
+        let (replacement, entry) = prefixed(AlterOpMarker::SetStorage(name));
+        return Some((mode, replacement, entry));
     }
     if word(verb, "SET") && word(object, "COMPRESSION") {
         // `SET COMPRESSION ColId | DEFAULT`: the binder checks the name.
@@ -321,41 +274,34 @@ pub(super) fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(u
             Token::Word(w) => w.value.to_ascii_lowercase(),
             _ => return None,
         };
-        let replacement = vec![
-            TokenWithSpan::new(Token::make_keyword("SET"), span),
-            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
-            marker(SET_COMPRESSION_MARKER),
-            TokenWithSpan::new(Token::LParen, span),
-            TokenWithSpan::new(Token::SingleQuotedString(name), span),
-            TokenWithSpan::new(Token::RParen, span),
-        ];
-        return Some((method, prefixed(replacement)));
+        let (replacement, entry) = prefixed(AlterOpMarker::SetCompression(name));
+        return Some((method, replacement, entry));
     }
     if word(verb, "SET") && word(object, "EXPRESSION") {
         let as_kw = next_significant(toks, object + 1)?;
         if !word(as_kw, "AS") {
             return None;
         }
-        let replacement = vec![TokenWithSpan::new(Token::make_keyword("SET"), span), TokenWithSpan::new(Token::make_keyword("DEFAULT"), span), marker(SET_EXPRESSION_MARKER)];
-        return Some((as_kw, prefixed(replacement)));
+        // The parenthesized expression after `AS` stays, so sqlparser parses `<placeholder>(expr)`.
+        let (replacement, entry) = prefixed(AlterOpMarker::SetExpression);
+        return Some((as_kw, replacement, entry));
     }
     if word(verb, "DROP") && (word(object, "EXPRESSION") || word(object, "IDENTITY")) {
         let identity = word(object, "IDENTITY");
         let mut last = object;
-        let mut name = if identity { DROP_IDENTITY_MARKER } else { DROP_EXPRESSION_MARKER };
+        let mut missing_ok = false;
         if let Some(if_kw) = next_significant(toks, object + 1).filter(|&k| word(k, "IF"))
             && let Some(exists) = next_significant(toks, if_kw + 1).filter(|&k| word(k, "EXISTS")) {
                 last = exists;
-                name = if identity { DROP_IDENTITY_IF_EXISTS_MARKER } else { DROP_EXPRESSION_IF_EXISTS_MARKER };
+                missing_ok = true;
             }
-        let replacement = vec![
-            TokenWithSpan::new(Token::make_keyword("SET"), span),
-            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
-            marker(name),
-            TokenWithSpan::new(Token::LParen, span),
-            TokenWithSpan::new(Token::RParen, span),
-        ];
-        return Some((last, prefixed(replacement)));
+        let marker = if identity {
+            AlterOpMarker::DropIdentity { missing_ok }
+        } else {
+            AlterOpMarker::DropExpression { missing_ok }
+        };
+        let (replacement, entry) = prefixed(marker);
+        return Some((last, replacement, entry));
     }
     None
 }
@@ -376,25 +322,20 @@ pub(super) fn number_span(toks: &[TokenWithSpan], from: usize) -> Option<(usize,
     matches!(toks[last].token, Token::Number(_, _)).then_some((first, last))
 }
 
-/// One identity item of `ALTER COLUMN c` (PG `alter_identity_column_option`) starting at token `k`:
-/// `SET GENERATED {ALWAYS | BY DEFAULT}`, `SET <sequence option>` (`INCREMENT [BY] n`, `START [WITH]
-/// n`, `MINVALUE n | NO MINVALUE`, `MAXVALUE n | NO MAXVALUE`, `CACHE n`, `[NO] CYCLE`) or
-/// `RESTART [[WITH] n]`. Returns the index of the item's last token and its call
-/// `<IDENTITY_OPTION_PREFIX><key>(value?)`. `None` when the token does not start an item.
-pub(super) fn identity_item_at(toks: &[TokenWithSpan], k: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+/// One identity item of `ALTER COLUMN c` (PG `alter_identity_column_option`) starting at token `k`.
+/// Returns the index of the item's last token and its typed [`IdentityAlterItem`].
+pub(super) fn identity_item_at(toks: &[TokenWithSpan], k: usize) -> Option<(usize, IdentityAlterItem)> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let set = word(k, "SET");
     if !set && !word(k, "RESTART") {
         return None;
     }
     let head = if set { next_significant(toks, k + 1)? } else { k };
-    // `last` is the item's last keyword token; `value` is the number that follows it, if the item takes one.
-    let (key, last, value): (&str, usize, Option<(usize, usize)>) = if !set {
-        // `RESTART [WITH] [n]`: the number is optional, and `WITH` must be followed by it.
+    let (last, item) = if !set {
         let last = opt_word(toks, head, "WITH");
         match number_span(toks, last + 1) {
-            Some(span) => ("restart", span.1, Some(span)),
-            None if last == head => ("restart", head, None),
+            Some((first, end)) => (end, IdentityAlterItem::Restart(Some(signed_number_text(toks, first, end)))),
+            None if last == head => (head, IdentityAlterItem::Restart(None)),
             None => return None,
         }
     } else {
@@ -402,60 +343,56 @@ pub(super) fn identity_item_at(toks: &[TokenWithSpan], k: usize) -> Option<(usiz
             "GENERATED" => {
                 let kind = next_significant(toks, head + 1)?;
                 if word(kind, "ALWAYS") {
-                    ("always", kind, None)
+                    (kind, IdentityAlterItem::Always)
                 } else if word(kind, "BY") {
                     let default = next_significant(toks, kind + 1)?;
                     if !word(default, "DEFAULT") {
                         return None;
                     }
-                    ("by default", default, None)
+                    (default, IdentityAlterItem::ByDefault)
                 } else {
                     return None;
                 }
             }
             "INCREMENT" | "START" => {
-                let key = if word(head, "INCREMENT") { "increment" } else { "start" };
-                let last = opt_word(toks, head, if key == "increment" { "BY" } else { "WITH" });
-                (key, last, Some(number_span(toks, last + 1)?))
+                let inc = word(head, "INCREMENT");
+                let last = opt_word(toks, head, if inc { "BY" } else { "WITH" });
+                let (first, end) = number_span(toks, last + 1)?;
+                let text = signed_number_text(toks, first, end);
+                (end, if inc { IdentityAlterItem::Increment(text) } else { IdentityAlterItem::Start(text) })
             }
             "MINVALUE" | "MAXVALUE" | "CACHE" => {
-                let key = match bare_word(&toks[head].token)?.as_str() {
-                    "MINVALUE" => "minvalue",
-                    "MAXVALUE" => "maxvalue",
-                    _ => "cache",
+                let kw = bare_word(&toks[head].token)?;
+                let (first, end) = number_span(toks, head + 1)?;
+                let text = signed_number_text(toks, first, end);
+                let item = match kw.as_str() {
+                    "MINVALUE" => IdentityAlterItem::MinValue(text),
+                    "MAXVALUE" => IdentityAlterItem::MaxValue(text),
+                    _ => IdentityAlterItem::Cache(text),
                 };
-                (key, head, Some(number_span(toks, head + 1)?))
+                (end, item)
             }
-            "CYCLE" => ("cycle", head, None),
+            "CYCLE" => (head, IdentityAlterItem::Cycle),
             "NO" => {
                 let what = next_significant(toks, head + 1)?;
-                match bare_word(&toks[what].token)?.as_str() {
-                    "CYCLE" => ("no cycle", what, None),
-                    "MINVALUE" => ("no minvalue", what, None),
-                    "MAXVALUE" => ("no maxvalue", what, None),
+                let item = match bare_word(&toks[what].token)?.as_str() {
+                    "CYCLE" => IdentityAlterItem::NoCycle,
+                    "MINVALUE" => IdentityAlterItem::NoMinValue,
+                    "MAXVALUE" => IdentityAlterItem::NoMaxValue,
                     _ => return None,
-                }
+                };
+                (what, item)
             }
             _ => return None,
         }
     };
-    let span = toks[k].span;
-    let mut call = vec![
-        TokenWithSpan::new(Token::Word(Word { value: format!("{IDENTITY_OPTION_PREFIX}{key}"), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span),
-        TokenWithSpan::new(Token::LParen, span),
-    ];
-    if let Some((first, last_number)) = value {
-        call.extend(toks[first..=last_number].iter().cloned());
-    }
-    call.push(TokenWithSpan::new(Token::RParen, span));
-    Some((value.map_or(last, |(_, end)| end), call))
+    Some((last, item))
 }
 
 /// For `ALTER [COLUMN] c SET GENERATED ...`, `ALTER [COLUMN] c SET <sequence option>` and `ALTER
 /// [COLUMN] c RESTART` (one or more items, see [`identity_item_at`]) with `ALTER` at token `i`: the
-/// index of the last token the rewrite replaces, and the replacement. The replacement keeps
-/// `ALTER [COLUMN] c` and writes `SET DEFAULT <IDENTITY_ALTER_MARKER>(<item calls>)`.
-pub(super) fn identity_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+/// index of the last token replaced, the replacement tokens, and the typed [`AlterOpEntry`].
+pub(super) fn identity_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>, AlterOpEntry)> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     if !word(i, "ALTER") {
         return None;
@@ -468,11 +405,11 @@ pub(super) fn identity_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usi
         return None;
     }
     let mut last = j;
-    let mut items: Vec<Vec<TokenWithSpan>> = Vec::new();
+    let mut items = Vec::new();
     while let Some(next) = next_significant(toks, last + 1) {
         match identity_item_at(toks, next) {
-            Some((end, call)) => {
-                items.push(call);
+            Some((end, item)) => {
+                items.push(item);
                 last = end;
             }
             None => break,
@@ -485,16 +422,8 @@ pub(super) fn identity_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usi
     let mut replacement: Vec<TokenWithSpan> = toks[i..=j].to_vec();
     replacement.push(TokenWithSpan::new(Token::make_keyword("SET"), span));
     replacement.push(TokenWithSpan::new(Token::make_keyword("DEFAULT"), span));
-    replacement.push(TokenWithSpan::new(Token::Word(Word { value: IDENTITY_ALTER_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span));
-    replacement.push(TokenWithSpan::new(Token::LParen, span));
-    for (n, call) in items.into_iter().enumerate() {
-        if n > 0 {
-            replacement.push(TokenWithSpan::new(Token::Comma, span));
-        }
-        replacement.extend(call);
-    }
-    replacement.push(TokenWithSpan::new(Token::RParen, span));
-    Some((last, replacement))
+    replacement.push(alter_marker(ALTER_PLACEHOLDER, span));
+    Some((last, replacement, AlterOpEntry { span, marker: AlterOpMarker::IdentityAlter(items) }))
 }
 
 /// `FROM f(..) AS (a int, b text)`: PG's `func_alias_clause` allows a column definition list without

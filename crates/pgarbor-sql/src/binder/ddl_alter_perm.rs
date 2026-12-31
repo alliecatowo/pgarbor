@@ -17,8 +17,9 @@ use sqlparser::ast::{
 };
 
 use super::super::context::Binder;
-use super::{syntax_at, ALTER_CONSTRAINT_MARKER, SET_ACCESS_METHOD_MARKER, SET_TABLESPACE_MARKER};
+use super::syntax_at;
 use crate::ir::{AlterAction, AlterRelKeyword, BoundExpr, BoundStatement, ExprKind, SqlValueOp};
+use crate::table_layout::{AlterOpMarker, TableLayout};
 
 // ---------------------------------------------------------------------------------------------
 // Relation kinds and ATSimplePermissions
@@ -74,49 +75,51 @@ pub(super) fn trigger_selector(b: &mut Binder, name: &Ident) -> TriggerSelector 
     }
 }
 
-/// The action word of a subcommand that is written as `VALIDATE CONSTRAINT "<marker>.."`.
-fn marked_action_word(name: &str) -> &'static str {
-    use crate::parser as p;
-    if let Some(rest) = name.strip_prefix(p::CLUSTER_MARKER) {
-        return if rest.is_empty() { "SET WITHOUT CLUSTER" } else { "CLUSTER ON" };
+/// The action word of a subcommand that is written as `VALIDATE CONSTRAINT "<placeholder>"`.
+fn marked_action_word(layout: Option<&TableLayout>, name: &Ident) -> &'static str {
+    match layout.and_then(|l| l.alter_op(name.span)) {
+        Some(AlterOpMarker::Cluster(Some(_))) => "CLUSTER ON",
+        Some(AlterOpMarker::Cluster(None)) => "SET WITHOUT CLUSTER",
+        Some(AlterOpMarker::Inherit { inherit: true, .. }) => "INHERIT",
+        Some(AlterOpMarker::Inherit { inherit: false, .. }) => "NO INHERIT",
+        Some(AlterOpMarker::OfType(Some(_))) => "OF",
+        Some(AlterOpMarker::OfType(None)) => "NOT OF",
+        Some(AlterOpMarker::AlterConstraint { .. }) => "ALTER CONSTRAINT",
+        Some(AlterOpMarker::SetAccessMethod(_)) => "SET ACCESS METHOD",
+        Some(AlterOpMarker::SetTablespace(_)) => "SET TABLESPACE",
+        Some(AlterOpMarker::WithoutOids) => "SET WITHOUT OIDS",
+        _ => "VALIDATE CONSTRAINT",
     }
-    if let Some(rest) = name.strip_prefix(p::INHERIT_MARKER) {
-        return if rest.starts_with('i') { "INHERIT" } else { "NO INHERIT" };
-    }
-    if let Some(rest) = name.strip_prefix(p::OF_TYPE_MARKER) {
-        return if rest.is_empty() { "NOT OF" } else { "OF" };
-    }
-    for (marker, word) in [
-        (ALTER_CONSTRAINT_MARKER, "ALTER CONSTRAINT"),
-        (SET_ACCESS_METHOD_MARKER, "SET ACCESS METHOD"),
-        (SET_TABLESPACE_MARKER, "SET TABLESPACE"),
-        (p::WITHOUT_OIDS_MARKER, "SET WITHOUT OIDS"),
-    ] {
-        if name.starts_with(marker) {
-            return word;
-        }
-    }
-    "VALIDATE CONSTRAINT"
 }
 
-/// The same for `ALTER COLUMN c SET DEFAULT "<marker>"(..)`.
-fn marked_column_action_word(name: &str) -> &'static str {
-    use crate::parser as p;
-    match name {
-        p::SET_EXPRESSION_MARKER => "ALTER COLUMN ... SET EXPRESSION",
-        p::DROP_EXPRESSION_MARKER | p::DROP_EXPRESSION_IF_EXISTS_MARKER => "ALTER COLUMN ... DROP EXPRESSION",
-        p::DROP_IDENTITY_MARKER | p::DROP_IDENTITY_IF_EXISTS_MARKER => "ALTER COLUMN ... DROP IDENTITY",
-        p::SET_STATISTICS_MARKER => "ALTER COLUMN ... SET STATISTICS",
-        p::SET_STORAGE_MARKER => "ALTER COLUMN ... SET STORAGE",
-        p::SET_COMPRESSION_MARKER => "ALTER COLUMN ... SET COMPRESSION",
-        p::IDENTITY_ALTER_MARKER | p::SET_COLUMN_OPTIONS_MARKER => "ALTER COLUMN ... SET",
-        p::RESET_COLUMN_OPTIONS_MARKER => "ALTER COLUMN ... RESET",
+/// The same for `ALTER COLUMN c SET DEFAULT <placeholder>`.
+fn marked_column_action_word(layout: Option<&TableLayout>, value: &Expr) -> &'static str {
+    let span = match value {
+        Expr::Identifier(id) => Some(id.span),
+        Expr::Function(f) => match f.name.0.first() {
+            Some(ObjectNamePart::Identifier(id)) => Some(id.span),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(marker) = span.and_then(|s| layout.and_then(|l| l.alter_op(s))) else {
+        return "ALTER COLUMN ... SET DEFAULT";
+    };
+    match marker {
+        AlterOpMarker::SetExpression => "ALTER COLUMN ... SET EXPRESSION",
+        AlterOpMarker::DropExpression { .. } => "ALTER COLUMN ... DROP EXPRESSION",
+        AlterOpMarker::DropIdentity { .. } => "ALTER COLUMN ... DROP IDENTITY",
+        AlterOpMarker::SetStatistics(_) => "ALTER COLUMN ... SET STATISTICS",
+        AlterOpMarker::SetStorage(_) => "ALTER COLUMN ... SET STORAGE",
+        AlterOpMarker::SetCompression(_) => "ALTER COLUMN ... SET COMPRESSION",
+        AlterOpMarker::IdentityAlter(_) | AlterOpMarker::ColumnOptions { reset: false, .. } => "ALTER COLUMN ... SET",
+        AlterOpMarker::ColumnOptions { reset: true, .. } => "ALTER COLUMN ... RESET",
         _ => "ALTER COLUMN ... SET DEFAULT",
     }
 }
 
 /// The action word of PG `alter_table_type_to_string`, used in `ALTER action X cannot be performed`.
-fn action_word(op: &AlterTableOperation) -> &'static str {
+fn action_word(layout: Option<&TableLayout>, op: &AlterTableOperation) -> &'static str {
     match op {
         AlterTableOperation::AddColumn { .. } => "ADD COLUMN",
         AlterTableOperation::DropColumn { .. } => "DROP COLUMN",
@@ -124,16 +127,13 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::AddConstraint { .. } => "ADD CONSTRAINT",
         AlterTableOperation::DropConstraint { .. } => "DROP CONSTRAINT",
         AlterTableOperation::RenameConstraint { .. } => "RENAME CONSTRAINT",
-        AlterTableOperation::ValidateConstraint { name } => marked_action_word(&name.value),
+        AlterTableOperation::ValidateConstraint { name } => marked_action_word(layout, name),
         AlterTableOperation::AlterColumn { op, .. } => match op {
             AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN ... SET DATA TYPE",
             AlterColumnOperation::SetNotNull => "ALTER COLUMN ... SET NOT NULL",
             AlterColumnOperation::DropNotNull => "ALTER COLUMN ... DROP NOT NULL",
-            AlterColumnOperation::SetDefault { value: Expr::Function(f) } => match f.name.0.first() {
-                Some(ObjectNamePart::Identifier(id)) => marked_column_action_word(&id.value),
-                _ => "ALTER COLUMN ... SET DEFAULT",
-            },
-            AlterColumnOperation::SetDefault { .. } | AlterColumnOperation::DropDefault => "ALTER COLUMN ... SET DEFAULT",
+            AlterColumnOperation::SetDefault { value } => marked_column_action_word(layout, value),
+            AlterColumnOperation::DropDefault => "ALTER COLUMN ... SET DEFAULT",
             AlterColumnOperation::AddGenerated { .. } => "ALTER COLUMN ... ADD IDENTITY",
         },
         AlterTableOperation::SetLogged => "SET LOGGED",
@@ -158,8 +158,12 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
 
 /// `ATSimplePermissions`: the action word when `kind` does not support `op`, `None` when it does.
 /// Renames and owner changes are allowed on every non-composite relation.
-pub(in crate::binder) fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
-    let moves = matches!(op, AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER));
+pub(in crate::binder) fn disallowed_action(layout: Option<&TableLayout>, kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
+    let moves = matches!(
+        op,
+        AlterTableOperation::ValidateConstraint { name }
+            if matches!(layout.and_then(|l| l.alter_op(name.span)), Some(AlterOpMarker::SetTablespace(_)))
+    );
     match kind {
         RelKind::MatView | RelKind::Index | RelKind::PartitionedIndex if moves => None,
         RelKind::Table | RelKind::PartitionedTable | RelKind::Toast => None,
@@ -191,11 +195,11 @@ pub(in crate::binder) fn disallowed_action(kind: RelKind, op: &AlterTableOperati
             | AlterTableOperation::RenameTable { .. }
             | AlterTableOperation::SetOptionsParens { .. }
             | AlterTableOperation::OwnerTo { .. } => None,
-            _ => Some(action_word(op)),
+            _ => Some(action_word(layout, op)),
         },
         _ => match op {
             AlterTableOperation::RenameTable { .. } | AlterTableOperation::OwnerTo { .. } => None,
-            _ => Some(action_word(op)),
+            _ => Some(action_word(layout, op)),
         },
     }
 }
@@ -204,11 +208,23 @@ pub(in crate::binder) fn disallowed_action(kind: RelKind, op: &AlterTableOperati
 // Literal helpers: sequence options, reloptions, constant folding
 // ---------------------------------------------------------------------------------------------
 
+/// Parse a signed integer literal matching [`int_literal`] semantics.
+pub(super) fn parse_signed_i64(text: &str) -> Result<i64> {
+    let err = || PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range");
+    if let Some(rest) = text.strip_prefix('-') {
+        rest.parse::<i64>().map_err(|_| err())?.checked_neg().ok_or_else(err)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        rest.parse::<i64>().map_err(|_| err())
+    } else {
+        text.parse::<i64>().map_err(|_| err())
+    }
+}
+
 /// PG `NumericOnly`: an integer literal, optionally signed.
 pub(super) fn int_literal(e: &Expr) -> Result<i64> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::Number(text, _) => text.to_string().parse::<i64>().map_err(|_| {
+            Value::Number(text, _) => text.parse::<i64>().map_err(|_| {
                 PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range")
             }),
             _ => Err(syntax_at("")),
@@ -252,7 +268,7 @@ pub(super) fn seq_options(opts: &[AstSeqOpt]) -> Result<CatSeqOpts> {
 pub(super) fn option_value_text(e: &Expr) -> Result<String> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::Number(text, _) => Ok(text.to_string()),
+            Value::Number(text, _) => Ok(text.clone()),
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
             Value::Boolean(flag) => Ok(if *flag {
                 "true".to_string()

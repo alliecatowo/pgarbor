@@ -2,10 +2,6 @@
 
 use super::*;
 
-/// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `ALTER CONSTRAINT`
-/// (see [`mark_alter_constraint`]).
-pub const ALTER_CONSTRAINT_MARKER: &str = "\0pgarbor alter constraint:";
-
 /// Marker identifier standing for a table constraint `NOT NULL column` inside `CHECK (marker + column)`.
 pub const TABLE_NOT_NULL_MARKER: &str = "\0pgarbor table not null";
 
@@ -161,9 +157,13 @@ pub(super) fn mark_table_not_null(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
 
 /// `ALTER TABLE t ALTER CONSTRAINT name { [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY .. }` (gram.y
 /// `AlterConstraintStmt`, `ConstraintAttributeSpec`). sqlparser lacks it, so the item becomes
-/// `VALIDATE CONSTRAINT "<marker>DIE Q:name"`: one flag each for deferrable, initially deferred, enforced and
-/// inherit (`y`, `n`, or `-` when not written) and one for a quoted name. `NOT VALID` is refused here.
-pub(super) fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// `VALIDATE CONSTRAINT "<placeholder>"` backed by a typed [`crate::table_layout::AlterOpEntry`].
+/// `NOT VALID` is refused here.
+pub(super) fn mark_alter_constraint(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    alter_ops: &mut Vec<crate::table_layout::AlterOpEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
@@ -238,40 +238,36 @@ pub(super) fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -
             };
             return Err(PgError::syntax(msg, pos(at)));
         }
-        let flag = |f: Option<bool>| match f {
-            Some(true) => 'y',
-            Some(false) => 'n',
-            None => '-',
-        };
-        let marked = format!(
-            "{ALTER_CONSTRAINT_MARKER}{}{}{}{}{}:{}",
-            flag(flags[0]),
-            flag(flags[1]),
-            flag(flags[2]),
-            flag(flags[3]),
-            flag(Some(name.quote_style.is_some())),
-            name.value
-        );
+        let span = toks[sig[k]].span;
+        alter_ops.push(crate::table_layout::AlterOpEntry {
+            span,
+            marker: crate::table_layout::AlterOpMarker::AlterConstraint {
+                name: name.value.clone(),
+                quoted: name.quote_style.is_some(),
+                deferrable: flags[0],
+                initially_deferred: flags[1],
+                enforced: flags[2],
+                inherit: flags[3],
+            },
+        });
         out.extend_from_slice(&toks[copied..sig[k]]);
-        out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), toks[sig[k]].span));
+        out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), span));
         out.extend_from_slice(&toks[sig[k] + 1..name_at]);
-        out.push(TokenWithSpan::new(Token::make_word(&marked, Some('"')), toks[name_at].span));
+        out.push(alter_marker(ALTER_PLACEHOLDER, span));
         copied = sig[last] + 1;
     }
     out.extend_from_slice(&toks[copied..]);
     Ok(out)
 }
 
-/// Prefix of the constraint name of a `VALIDATE CONSTRAINT` item that stands for `SET ACCESS METHOD`
-/// (see [`mark_set_access_method`]). The method name follows; nothing follows for `DEFAULT`.
-pub const SET_ACCESS_METHOD_MARKER: &str = "\0pgarbor set access method:";
-
-/// The same for `SET TABLESPACE`; the tablespace name follows.
-pub const SET_TABLESPACE_MARKER: &str = "\0pgarbor set tablespace:";
-
 /// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`) and `SET TABLESPACE name`.
-/// sqlparser lacks them, so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
-pub(super) fn mark_set_access_method(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// sqlparser lacks them, so the item becomes `VALIDATE CONSTRAINT "<placeholder>"` backed by a typed
+/// [`crate::table_layout::AlterOpEntry`].
+pub(super) fn mark_set_access_method(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    alter_ops: &mut Vec<crate::table_layout::AlterOpEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
@@ -284,32 +280,38 @@ pub(super) fn mark_set_access_method(toks: Vec<TokenWithSpan>, src: &SourceMap) 
         if sig[k] < copied || word(k).as_deref() != Some("SET") {
             continue;
         }
-        let (marker, name_k) = match (word(k + 1).as_deref(), word(k + 2).as_deref()) {
-            (Some("ACCESS"), Some("METHOD")) => (SET_ACCESS_METHOD_MARKER, k + 3),
-            (Some("TABLESPACE"), _) => (SET_TABLESPACE_MARKER, k + 2),
+        let (is_tablespace, name_k) = match (word(k + 1).as_deref(), word(k + 2).as_deref()) {
+            (Some("ACCESS"), Some("METHOD")) => (false, k + 3),
+            (Some("TABLESPACE"), _) => (true, k + 2),
             _ => continue,
         };
         let Some(&name_at) = sig.get(name_k) else {
-            if marker == SET_TABLESPACE_MARKER {
+            if is_tablespace {
                 return Err(unexpected_token(&toks, toks.len() - 1, src));
             }
             continue;
         };
-        let name = if marker == SET_ACCESS_METHOD_MARKER && word(name_k).as_deref() == Some("DEFAULT") {
-            String::new()
+        let marker = if is_tablespace {
+            match ident_text(&toks[name_at].token) {
+                Some(n) => crate::table_layout::AlterOpMarker::SetTablespace(n),
+                None => continue,
+            }
+        } else if word(name_k).as_deref() == Some("DEFAULT") {
+            crate::table_layout::AlterOpMarker::SetAccessMethod(None)
         } else {
             match ident_text(&toks[name_at].token) {
-                Some(n) => n,
+                Some(n) => crate::table_layout::AlterOpMarker::SetAccessMethod(Some(n)),
                 None => continue,
             }
         };
         let span = toks[sig[k]].span;
+        alter_ops.push(crate::table_layout::AlterOpEntry { span, marker });
         out.extend_from_slice(&toks[copied..sig[k]]);
         out.push(TokenWithSpan::new(Token::make_keyword("VALIDATE"), span));
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
         out.push(TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span));
         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
-        out.push(TokenWithSpan::new(Token::make_word(&format!("{marker}{name}"), Some('"')), toks[name_at].span));
+        out.push(alter_marker(ALTER_PLACEHOLDER, span));
         copied = name_at + 1;
     }
     out.extend_from_slice(&toks[copied..]);

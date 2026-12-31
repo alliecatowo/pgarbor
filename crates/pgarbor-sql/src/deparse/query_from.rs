@@ -102,7 +102,7 @@ impl<'e> Printer<'e> {
                     let mut list: Vec<String> = Vec::new();
                     let mut differs = false;
                     for (j, column) in r.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
-                        let wanted = shown_names.get(j).cloned().unwrap_or_else(|| column.name.to_string());
+                        let wanted = shown_names.get(j).cloned().unwrap_or_else(|| column.name.clone());
                         let mut shown = wanted.clone();
                         let mut n = 0u32;
                         while list.contains(&shown) {

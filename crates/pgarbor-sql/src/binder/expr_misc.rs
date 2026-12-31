@@ -393,7 +393,7 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
 pub(crate) fn clamp_interval_precision(b: &mut Binder, precision: Option<u64>) -> Option<u64> {
     let max = pgarbor_types::datetime::MAX_INTERVAL_PRECISION as u64;
     match precision {
-        Some(p) if p > max && p <= i32::MAX as u64 => {
+        Some(p) if p > max && i32::try_from(p).is_ok() => {
             b.notice(
                 PgError::new(
                     SqlState::INVALID_PARAMETER_VALUE,

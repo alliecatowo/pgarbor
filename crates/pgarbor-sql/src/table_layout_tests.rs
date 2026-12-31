@@ -60,3 +60,63 @@ fn unknown_like_option_is_a_syntax_error() {
     let e = extract(toks, &SourceMap::new(sql)).expect_err("unknown option");
     assert_eq!((e.sqlstate.code(), e.position), ("42601", Some(34)));
 }
+
+#[test]
+fn alter_op_markers_do_not_collide_with_user_sql_or_leak() {
+    use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Expr, Statement};
+
+    let stmts = crate::parser::parse(
+        "ALTER TABLE t CLUSTER ON idx, VALIDATE CONSTRAINT \"pgarbor_alter_op\", \
+         ALTER COLUMN c SET EXPRESSION AS (a + 1), \
+         ALTER COLUMN d SET DEFAULT \"pgarbor_alter_op\"(2), \
+         ALTER CONSTRAINT fk NOT ENFORCED, \
+         SET TABLESPACE ts1; \
+         ALTER TABLE t VALIDATE CONSTRAINT \"pgarbor_alter_op\", \
+         ALTER COLUMN e SET DEFAULT \"pgarbor_alter_op\";",
+    )
+    .expect("parses");
+    assert_eq!(stmts.len(), 2);
+
+    let first_layout = stmts[0].table_layout.as_ref().expect("first layout");
+    assert_eq!(first_layout.alter_ops.len(), 4);
+    let crate::parser::Parsed::Ast(first_ast) = &stmts[0].parsed else { panic!("expected AST") };
+    let Statement::AlterTable(first_at) = first_ast.as_ref() else { panic!("expected AlterTable") };
+    assert_eq!(first_at.operations.len(), 6);
+
+    // Subcommand 0: CLUSTER ON idx (marked).
+    let AlterTableOperation::ValidateConstraint { name: cluster_name } = &first_at.operations[0] else { panic!("expected cluster") };
+    assert!(matches!(first_layout.alter_op(cluster_name.span), Some(AlterOpMarker::Cluster(Some((n, false)))) if n == "idx"));
+
+    // Subcommand 1: user VALIDATE CONSTRAINT "pgarbor_alter_op" (must NOT collide).
+    let AlterTableOperation::ValidateConstraint { name: user_name } = &first_at.operations[1] else { panic!("expected validate") };
+    assert_eq!(user_name.value, "pgarbor_alter_op");
+    assert_eq!(first_layout.alter_op(user_name.span), None);
+
+    // Subcommand 2: SET EXPRESSION AS (a + 1) (marked).
+    let AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDefault { value: Expr::Function(f) }, .. } = &first_at.operations[2] else {
+        panic!("expected set expression");
+    };
+    let sqlparser::ast::ObjectNamePart::Identifier(fn_id) = &f.name.0[0] else { panic!("expected ident") };
+    assert_eq!(first_layout.alter_op(fn_id.span), Some(&AlterOpMarker::SetExpression));
+
+    // Subcommand 3: user SET DEFAULT "pgarbor_alter_op"(2) (must NOT collide).
+    let AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDefault { value: Expr::Function(uf) }, .. } = &first_at.operations[3] else {
+        panic!("expected user default call");
+    };
+    let sqlparser::ast::ObjectNamePart::Identifier(uf_id) = &uf.name.0[0] else { panic!("expected ident") };
+    assert_eq!(first_layout.alter_op(uf_id.span), None);
+
+    // Subcommand 4: ALTER CONSTRAINT fk NOT ENFORCED (marked).
+    let AlterTableOperation::ValidateConstraint { name: ac_name } = &first_at.operations[4] else { panic!("expected alter constraint") };
+    assert!(matches!(
+        first_layout.alter_op(ac_name.span),
+        Some(AlterOpMarker::AlterConstraint { name, quoted: false, enforced: Some(false), .. }) if name == "fk"
+    ));
+
+    // Subcommand 5: SET TABLESPACE ts1 (marked).
+    let AlterTableOperation::ValidateConstraint { name: ts_name } = &first_at.operations[5] else { panic!("expected set tablespace") };
+    assert_eq!(first_layout.alter_op(ts_name.span), Some(&AlterOpMarker::SetTablespace("ts1".to_string())));
+
+    // Second statement must not inherit any markers from the first.
+    assert!(stmts[1].table_layout.as_ref().is_none_or(|l| l.alter_ops.is_empty()));
+}

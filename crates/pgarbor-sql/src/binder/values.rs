@@ -269,14 +269,14 @@ fn try_bind_fast_insert_row(row: &[Expr], targets: &[InsertTargetCol], kinds: &[
                 Value::Number(s, false) => {
                     let val = parse_ascii_u64(s)?;
                     match kind {
-                        FastColKind::Int2 if val <= i16::MAX as u64 => {
-                            BoundExpr::constant(Datum::Int2(val as i16), TypeId::INT2)
+                        FastColKind::Int2 if let Ok(v) = i16::try_from(val) => {
+                            BoundExpr::constant(Datum::Int2(v), TypeId::INT2)
                         }
-                        FastColKind::Int4 if val <= i32::MAX as u64 => {
-                            BoundExpr::constant(Datum::Int4(val as i32), TypeId::INT4)
+                        FastColKind::Int4 if let Ok(v) = i32::try_from(val) => {
+                            BoundExpr::constant(Datum::Int4(v), TypeId::INT4)
                         }
-                        FastColKind::Int8 if val <= i64::MAX as u64 => {
-                            BoundExpr::constant(Datum::Int8(val as i64), TypeId::INT8)
+                        FastColKind::Int8 if let Ok(v) = i64::try_from(val) => {
+                            BoundExpr::constant(Datum::Int8(v), TypeId::INT8)
                         }
                         _ => return None,
                     }

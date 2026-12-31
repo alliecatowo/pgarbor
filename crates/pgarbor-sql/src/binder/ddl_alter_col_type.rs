@@ -25,13 +25,14 @@ use super::super::stored::{
     store_again, DdlDefaultTarget,
 };
 use super::super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
-use super::perm::{int_literal, option_value_text, seq_options};
+use super::perm::{parse_signed_i64, seq_options};
 use super::{
     bind_collation, is_system_column, no_names, quote_ident, scope_col_name, syntax_at,
     transform_ctx, with_row_scope, with_table_scope, Evolving,
 };
 use crate::diag;
 use crate::ir::{AlterTableCmd, BoundExpr, CoercionForm};
+use crate::table_layout::{AlterOpMarker, IdentityAlterItem};
 
 /// Whether a column of type `ty` would hold rows of the composite type `rowtype`: directly, through an array, a domain
 /// or an attribute of a composite (PG `CheckAttributeType`). The walk is iterative over a visited set: PG's
@@ -298,21 +299,8 @@ pub(super) fn cmd_alter_column(
             ev.cols[idx].not_null = false;
         }
         AlterColumnOperation::SetDefault { value } => {
-            if let Some((marker, calls)) = marker_call(value)
-                && marker == crate::parser::IDENTITY_ALTER_MARKER {
-                    return cmd_alter_identity(&col, &calls, out);
-                }
-            if let Some((marker, args)) = marker_call(value) {
-                let reset = marker == crate::parser::RESET_COLUMN_OPTIONS_MARKER;
-                if reset || marker == crate::parser::SET_COLUMN_OPTIONS_MARKER {
-                    let items = args.iter().map(|a| option_value_text(a)).collect::<Result<Vec<_>>>()?;
-                    let attr = if reset { ColumnAttribute::ResetOptions(items) } else { ColumnAttribute::Options(items) };
-                    out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr });
-                    return Ok(());
-                }
-            }
-            if let Some((marker, arg)) = expression_marker(value) {
-                return cmd_alter_expression(b, ev, idx, &col, marker, arg, out);
+            if let Some((marker, arg)) = alter_op_marker(b, value) {
+                return cmd_alter_marker(b, ev, idx, &col, marker, arg, out);
             }
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;
@@ -427,62 +415,50 @@ pub(super) fn cmd_alter_column(
     Ok(())
 }
 
-/// A call `"name"(args...)` written by the parser as a marker (quoted name holding a NUL): the marker
-/// name and its argument expressions.
-fn marker_call(value: &Expr) -> Option<(&str, Vec<&Expr>)> {
-    let Expr::Function(f) = value else {
-        return None;
-    };
-    let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else {
-        return None;
-    };
-    if id.quote_style != Some('"') {
-        return None;
-    }
-    let args: Vec<&Expr> = match &f.args {
-        FunctionArguments::List(list) => list
-            .args
-            .iter()
-            .filter_map(|a| match a {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+/// Look up the typed [`AlterOpMarker`] attached to a `SET DEFAULT` placeholder token.
+fn alter_op_marker<'a>(b: &Binder, value: &'a Expr) -> Option<(AlterOpMarker, Option<&'a Expr>)> {
+    let (span, arg) = match value {
+        Expr::Identifier(id) => (id.span, None),
+        Expr::Function(f) => {
+            let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else {
+                return None;
+            };
+            let arg = match &f.args {
+                FunctionArguments::List(list) => list.args.iter().find_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                }),
                 _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+            };
+            (id.span, arg)
+        }
+        _ => return None,
     };
-    Some((id.value.as_str(), args))
+    let marker = b.table_layout.as_ref()?.alter_op(span)?.clone();
+    Some((marker, arg))
 }
 
 /// `ALTER COLUMN c SET GENERATED {ALWAYS | BY DEFAULT}`, `SET <sequence option>` and `RESTART [WITH n]`
-/// (PG `ATExecSetIdentity`), as the item calls that `parser::identity_alter_at` writes. The kind (when
-/// given) and the sequence options become one `SetIdentity` command; `RESTART` sets `restart`. The
-/// catalog reports a column that is not an identity column (55000).
-fn cmd_alter_identity(col: &str, calls: &[&Expr], out: &mut Vec<AlterTableCmd>) -> Result<()> {
+/// (PG `ATExecSetIdentity`). The kind (when given) and the sequence options become one `SetIdentity`
+/// command; `RESTART` sets `restart`. The catalog reports a column that is not an identity column (55000).
+fn cmd_alter_identity(col: &str, items: &[IdentityAlterItem], out: &mut Vec<AlterTableCmd>) -> Result<()> {
     let mut kind = None;
     let mut options = CatSeqOpts::default();
-    for call in calls {
-        let Some((name, args)) = marker_call(call) else {
-            return Err(syntax_at(""));
-        };
-        let key = name
-            .strip_prefix(crate::parser::IDENTITY_OPTION_PREFIX)
-            .ok_or_else(|| syntax_at(""))?;
-        let arg = args.first().copied();
-        match (key, arg) {
-            ("always", None) => kind = Some(IdentityKind::Always),
-            ("by default", None) => kind = Some(IdentityKind::ByDefault),
-            ("increment", Some(e)) => options.increment = Some(int_literal(e)?),
-            ("start", Some(e)) => options.start = Some(int_literal(e)?),
-            ("minvalue", Some(e)) => options.minvalue = Some(SeqBound::Value(int_literal(e)?)),
-            ("no minvalue", None) => options.minvalue = Some(SeqBound::Default),
-            ("maxvalue", Some(e)) => options.maxvalue = Some(SeqBound::Value(int_literal(e)?)),
-            ("no maxvalue", None) => options.maxvalue = Some(SeqBound::Default),
-            ("cache", Some(e)) => options.cache = Some(int_literal(e)?),
-            ("cycle", None) => options.cycle = Some(true),
-            ("no cycle", None) => options.cycle = Some(false),
-            ("restart", None) => options.restart = Some(None),
-            ("restart", Some(e)) => options.restart = Some(Some(int_literal(e)?)),
-            _ => return Err(syntax_at("")),
+    for item in items {
+        match item {
+            IdentityAlterItem::Always => kind = Some(IdentityKind::Always),
+            IdentityAlterItem::ByDefault => kind = Some(IdentityKind::ByDefault),
+            IdentityAlterItem::Increment(s) => options.increment = Some(parse_signed_i64(s)?),
+            IdentityAlterItem::Start(s) => options.start = Some(parse_signed_i64(s)?),
+            IdentityAlterItem::MinValue(s) => options.minvalue = Some(SeqBound::Value(parse_signed_i64(s)?)),
+            IdentityAlterItem::NoMinValue => options.minvalue = Some(SeqBound::Default),
+            IdentityAlterItem::MaxValue(s) => options.maxvalue = Some(SeqBound::Value(parse_signed_i64(s)?)),
+            IdentityAlterItem::NoMaxValue => options.maxvalue = Some(SeqBound::Default),
+            IdentityAlterItem::Cache(s) => options.cache = Some(parse_signed_i64(s)?),
+            IdentityAlterItem::Cycle => options.cycle = Some(true),
+            IdentityAlterItem::NoCycle => options.cycle = Some(false),
+            IdentityAlterItem::Restart(None) => options.restart = Some(None),
+            IdentityAlterItem::Restart(Some(s)) => options.restart = Some(Some(parse_signed_i64(s)?)),
         }
     }
     out.push(AlterTableCmd::SetIdentity {
@@ -493,38 +469,33 @@ fn cmd_alter_identity(col: &str, calls: &[&Expr], out: &mut Vec<AlterTableCmd>) 
     Ok(())
 }
 
-/// The call the parser writes for `ALTER COLUMN c SET EXPRESSION AS (e)` and
-/// `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]` (`parser::mark_expression_alters`): the marker name
-/// and the first argument (the SET expression). `None` for any other `SET DEFAULT` value.
-fn expression_marker(value: &Expr) -> Option<(&str, Option<&Expr>)> {
-    let (marker, args) = marker_call(value)?;
-    Some((marker, args.first().copied()))
-}
-
-/// `ALTER COLUMN c SET EXPRESSION AS (e)` and `DROP EXPRESSION [IF EXISTS]` on one column. The SET
-/// expression is bound like a generation expression (see the `ColumnOption::Generated` arm above).
-/// Whether the column is generated at all is checked by the catalog (`set_generation_expression`,
-/// `drop_expression`).
-fn cmd_alter_expression(
+/// Dispatch a rewritten `ALTER COLUMN` subcommand from [`TableLayout::alter_ops`].
+fn cmd_alter_marker(
     b: &mut Binder,
     ev: &Evolving,
     idx: usize,
     col: &str,
-    marker: &str,
+    marker: AlterOpMarker,
     arg: Option<&Expr>,
     out: &mut Vec<AlterTableCmd>,
 ) -> Result<()> {
     match (marker, arg) {
-        (crate::parser::SET_STATISTICS_MARKER, Some(value)) => {
+        (AlterOpMarker::IdentityAlter(items), None) => cmd_alter_identity(col, &items, out),
+        (AlterOpMarker::ColumnOptions { reset, items }, None) => {
+            let attr = if reset { ColumnAttribute::ResetOptions(items) } else { ColumnAttribute::Options(items) };
+            out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr });
+            Ok(())
+        }
+        (AlterOpMarker::SetStatistics(raw), None) => {
             // `SET STATISTICS n` (-1 = default); the catalog checks the range (22023 `statistics target .. is too low`).
-            let n = int_literal(value)?;
+            let n = parse_signed_i64(&raw)?;
             let target = i32::try_from(n).map_err(|_| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))?;
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Statistics(target) });
             Ok(())
         }
-        (crate::parser::SET_STORAGE_MARKER, Some(value)) => {
+        (AlterOpMarker::SetStorage(mode), None) => {
             // `SET STORAGE mode`; the catalog rejects a non-PLAIN mode for a non-toastable type (0A000).
-            let code = match option_value_text(value)?.as_str() {
+            let code = match mode.as_str() {
                 "plain" => b'p',
                 "external" => b'e',
                 "extended" => b'x',
@@ -539,12 +510,12 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
             Ok(())
         }
-        (crate::parser::SET_COMPRESSION_MARKER, Some(value)) => {
-            let code = super::super::ddl_alter_other::compression_code(&option_value_text(value)?)?;
+        (AlterOpMarker::SetCompression(method), None) => {
+            let code = super::super::ddl_alter_other::compression_code(&method)?;
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Compression(code) });
             Ok(())
         }
-        (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
+        (AlterOpMarker::SetExpression, Some(value)) => {
             // Only a generated column has an expression to replace; say so before binding the new one.
             let plain = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.column_by_name(col).is_some_and(|c| c.generated.is_none()));
             if plain {
@@ -570,10 +541,10 @@ fn cmd_alter_expression(
                 )
             })?;
             // PG cooks these without the query text: no error position.
-                    reject_generated_refs(&bound, &refs, &col_names, &|attnum, _| ev.is_generated(attnum)).map_err(|mut e| {
-                        e.position = None;
-                        e
-                    })?;
+            reject_generated_refs(&bound, &refs, &col_names, &|attnum, _| ev.is_generated(attnum)).map_err(|mut e| {
+                e.position = None;
+                e
+            })?;
             if inlined_volatility(b, &bound)? != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
@@ -583,20 +554,12 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetExpression { column: col.to_string(), expr: stored });
             Ok(())
         }
-        (crate::parser::DROP_EXPRESSION_MARKER, None) => {
-            out.push(AlterTableCmd::DropExpression { column: col.to_string(), missing_ok: false });
+        (AlterOpMarker::DropExpression { missing_ok }, None) => {
+            out.push(AlterTableCmd::DropExpression { column: col.to_string(), missing_ok });
             Ok(())
         }
-        (crate::parser::DROP_EXPRESSION_IF_EXISTS_MARKER, None) => {
-            out.push(AlterTableCmd::DropExpression { column: col.to_string(), missing_ok: true });
-            Ok(())
-        }
-        (crate::parser::DROP_IDENTITY_MARKER, None) => {
-            out.push(AlterTableCmd::DropIdentity { column: col.to_string(), missing_ok: false });
-            Ok(())
-        }
-        (crate::parser::DROP_IDENTITY_IF_EXISTS_MARKER, None) => {
-            out.push(AlterTableCmd::DropIdentity { column: col.to_string(), missing_ok: true });
+        (AlterOpMarker::DropIdentity { missing_ok }, None) => {
+            out.push(AlterTableCmd::DropIdentity { column: col.to_string(), missing_ok });
             Ok(())
         }
         _ => Err(syntax_at("EXPRESSION")),
