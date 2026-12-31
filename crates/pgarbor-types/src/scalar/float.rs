@@ -121,7 +121,7 @@ fn hex_value(lit: &HexLit, precision: i64, min_exp: i64) -> f64 {
     if lit.mantissa == 0 {
         return if lit.neg { -0.0 } else { 0.0 };
     }
-    let top = lit.exp + i64::from(63 - lit.mantissa.leading_zeros());
+    let top = lit.exp + i64::from(lit.mantissa.ilog2());
     let mut last = (top - (precision - 1)).max(min_exp);
     let shift = last - lit.exp;
     let q = if shift <= 0 {
