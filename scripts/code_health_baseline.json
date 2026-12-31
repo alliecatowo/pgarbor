@@ -10,7 +10,7 @@
     "packaging_canonical": "0.1.0-pre-alpha.5"
   },
   "large_fn_loc_limit": 250,
-  "new_file_loc_limit": 800,
+  "new_file_loc_limit": 700,
   "ratchets": {
     "allow_attrs": 14,
     "allow_attrs_by_lint": {

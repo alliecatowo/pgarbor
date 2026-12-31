@@ -360,3 +360,39 @@ fn wave62_closures_and_file_fdw_plan_defaults() -> Result<()> {
     assert_eq!(err.sqlstate.code(), "22012");
     Ok(())
 }
+
+#[test]
+fn gh_481_short_neighbor_keys_do_not_exhaust_rowid_space() -> Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("gh481.pga");
+
+    {
+        let db = Database::create(&path, crate::types::OpenOptions::default())?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query(
+            "CREATE TABLE t_brin_481(x int); \
+             CREATE INDEX ON t_brin_481 USING brin (x); \
+             INSERT INTO t_brin_481 VALUES (1), (2);",
+        )?;
+        assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_brin_481")?, "2");
+
+        s.simple_query(
+            "CREATE TABLE t_nnd_481(x int); \
+             CREATE UNIQUE INDEX ON t_nnd_481 (x NULLS FIRST) NULLS NOT DISTINCT; \
+             INSERT INTO t_nnd_481 VALUES (NULL);",
+        )?;
+        assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_nnd_481")?, "1");
+    }
+
+    // Reopen cold so max_rowid() initializes rowid counters against adjacent short index keys.
+    {
+        let db = Database::open(&path, crate::types::OpenOptions::default())?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("INSERT INTO t_brin_481 VALUES (3);")?;
+        assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_brin_481")?, "3");
+
+        s.simple_query("INSERT INTO t_nnd_481 VALUES (1);")?;
+        assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_nnd_481")?, "2");
+    }
+    Ok(())
+}

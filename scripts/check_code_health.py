@@ -16,7 +16,7 @@ import sys
 from typing import Any
 
 DEFAULT_BASELINE_PATH = Path("scripts/code_health_baseline.json")
-NEW_FILE_LOC_LIMIT = 800
+NEW_FILE_LOC_LIMIT = 700
 
 # Patterns for hard invariants.
 INCLUDE_MACRO_RE = re.compile(r'include_(?:str|bytes)!\s*\(([^;]{0,400})\)', re.DOTALL)
