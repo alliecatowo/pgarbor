@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 */
 .product .site-footer {
   display: grid;
-  grid-template-columns: 2fr 1fr 1fr 1fr;
+  grid-template-columns: 1.5fr repeat(4, 1fr);
   align-items: start;
   gap: 35px;
   padding-block: 52px 72px;
@@ -353,4 +353,27 @@
 }
 .choice-panel a:hover {
   text-decoration: underline;
+}
+
+.press-assets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 18px;
+}
+.press-assets a {
+  display: grid;
+  grid-template-rows: 170px auto;
+  place-items: center;
+  gap: 12px;
+  background: #edf5ef;
+  padding: 14px;
+  border-radius: 18px;
+  text-align: center;
+}
+.press-assets img {
+  max-width: 100%;
+  height: auto;
+}
+.press-assets a:hover {
+  background: #e1efdf;
 }
