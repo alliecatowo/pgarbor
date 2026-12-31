@@ -12,6 +12,12 @@ weight = 12
 3. Choose **Compare**, keep **main** as the reference, select **shows** and press **Compare rows**. Each changed row appears twice, once for the old price and once for the new price.
 4. Choose **Examples → Sales by stage** and run it. Canopy now projects 81,550. Switch to **main** and run the same calculation to see the original 72,675.
 
+## Explore the branch tree
+
+Open **Branches** or choose **Manage branches** in the branch picker. The green marker shows where the next query runs. Search for a branch name or a snapshot label. Parent branches stay visible so you can trace a match back to its source.
+
+Choose **Switch** to change the active branch. To stay on the current branch, choose **Compare** beside another branch and select a table. The reference rows are marked with a minus and the current rows with a plus. **Compare** in the SQL editor starts with the current branch’s parent when available. The comparison uses the parent’s present data, which may have changed since the fork. Commit or roll back an open transaction before switching or comparing.
+
 ## Preserve a version
 
 Choose **Branches → New snapshot** to name the current committed state of the `postgres` database. After another change, choose **Restore as branch** beside that snapshot and give the recovered branch a new name. Both versions remain available for comparison. [Try a complete recovery with ticket prices](/docs/team-sql/).

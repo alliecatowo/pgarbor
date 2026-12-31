@@ -12,6 +12,7 @@ import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
 import { DownloadSql, SavedQueries } from "./saved-queries";
 import QuerySdk from "./query-sdk";
 import QueryTabs, { useQueryTabs } from "./query-tabs";
+import { BranchMap } from "./branch-map";
 import CloudCompare from "./cloud-compare";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
@@ -159,6 +160,19 @@ export default function CloudSql({
   const locked = !!shared && protectedBranch;
   const catalog = state.catalog?.branch === branch ? state.catalog : undefined;
   const schema = useMemo(() => completions(catalog), [catalog]);
+  const [mapVisible, showMap] = useState(false);
+  function switchBranch(name: string) {
+    update({
+      branch: name,
+      results: [],
+      requestId: "",
+      status: "",
+      error: "",
+      sample: "",
+      index: 0,
+    });
+    showMap(false);
+  }
   const [creating, open] = useState(false);
   const [candidate, rename] = useState("");
   const duplicate = state.branches.includes(candidate);
@@ -316,17 +330,7 @@ export default function CloudSql({
               className="min-w-0 max-w-60 truncate"
               disabled={busy}
               value={branch}
-              onChange={(e) => {
-                update({
-                  branch: e.target.value,
-                  results: [],
-                  requestId: "",
-                  status: "",
-                  error: "",
-                  sample: "",
-                  index: 0,
-                });
-              }}
+              onChange={(e) => switchBranch(e.target.value)}
             >
               {state.directory.map((b) => (
                 <option key={b.name} value={b.name}>
@@ -339,6 +343,32 @@ export default function CloudSql({
               ))}
             </select>
           </label>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => showMap(true)}
+          >
+            <GitBranch />
+            Branch map
+          </Button>
+          <Dialog open={mapVisible} onOpenChange={showMap}>
+            <DialogContent className="max-h-[85dvh] overflow-y-auto grid-cols-1 sm:max-w-xl">
+              <DialogHeader>
+                <DialogTitle>Branch map</DialogTitle>
+                <DialogDescription>
+                  Switch the current tab while keeping its SQL draft. Results
+                  clear when you switch.
+                </DialogDescription>
+              </DialogHeader>
+              <BranchMap
+                branches={state.directory}
+                active={branch}
+                disabled={busy}
+                choose={switchBranch}
+                protectedNames={state.protections?.map((r) => r.branch)}
+              />
+            </DialogContent>
+          </Dialog>
           {!preview && !shared && state.protections && (
             <BranchProtection
               owner={owner}
