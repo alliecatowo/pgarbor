@@ -563,12 +563,12 @@ pub(crate) fn install_config_reload_hook_guarded(
     opts: ReloadHookOpts,
 ) {
     let ReloadHookOpts { has_hba, has_tls, skip_guard, audit_log, branch, listen_label } = opts;
-    let reload_db = db.clone();
+    let read_setting = db.server_setting_reader();
     db.on_config_reload(move || {
+        super::reload_authentication_timeout_with(&read_setting, &handle);
         if skip_guard.as_ref().is_some_and(|g| g.load(Ordering::Acquire)) {
             return Ok(());
         }
-        super::reload_authentication_timeout(&reload_db, &handle);
         let mut errors = Vec::new();
         if has_hba {
             match handle.reload_hba() {

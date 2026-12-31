@@ -339,9 +339,11 @@ pub(crate) fn parse_history_size_mb_str(raw: &str) -> CliResult<Option<u64>> {
     })
 }
 
-pub(crate) fn reload_authentication_timeout(db: &Database, handle: &ServerHandle) {
-    let secs = db
-        .server_setting("authentication_timeout")
+pub(crate) fn reload_authentication_timeout_with(
+    read_setting: &impl Fn(&str) -> Option<String>,
+    handle: &ServerHandle,
+) {
+    let secs = read_setting("authentication_timeout")
         .and_then(|raw| {
             let def = pgarbor::guc_def::find_def("authentication_timeout")?;
             pgarbor::guc_value::parse_int(def, &raw).ok()
@@ -380,11 +382,11 @@ mod tests {
         let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
         s.simple_query("ALTER SYSTEM SET authentication_timeout = '12s'").expect("alter system");
         s.simple_query("SELECT pg_reload_conf()").expect("reload");
-        reload_authentication_timeout(&db, &handle);
         assert_eq!(db.server_setting("authentication_timeout").as_deref(), Some("12s"));
         s.simple_query("ALTER SYSTEM RESET authentication_timeout").expect("reset");
         s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
         server.shutdown().expect("shutdown");
+        db.close().expect("close");
     }
 
     #[test]

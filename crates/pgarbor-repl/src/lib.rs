@@ -194,7 +194,7 @@ impl std::fmt::Debug for StandbyConfig {
             .field("recovery_min_apply_delay", &self.recovery_min_apply_delay)
             .field("wal_retrieve_retry_interval", &self.wal_retrieve_retry_interval)
             .field("max_standby_streaming_delay", &self.max_standby_streaming_delay)
-            .field("primary_conninfo", &(!self.primary_conninfo.is_empty()).then_some("[SET]").unwrap_or(""))
+            .field("primary_conninfo", &if !self.primary_conninfo.is_empty() { "[SET]" } else { "" })
             .field("primary_slot_name", &self.primary_slot_name)
             .field("allow_full_copy", &self.allow_full_copy)
             .field("standby_id", &self.standby_id)

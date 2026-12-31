@@ -402,6 +402,12 @@ impl Database {
         server_setting_inner(&self.inner, name)
     }
 
+    /// Weak-referenced lookup for reload hooks (avoids `DbInner` -> `reload_hooks` -> `DbInner` cycles).
+    pub fn server_setting_reader(&self) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.inner);
+        move |name| weak.upgrade().and_then(|inner| server_setting_inner(&inner, name))
+    }
+
     /// The core engine (advanced use: wire server, tooling).
     pub fn engine(&self) -> &Arc<Engine> {
         &self.inner.engine

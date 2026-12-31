@@ -413,6 +413,28 @@ fn conn_reject_error(reject: ConnReject) -> PgError {
     fatal_state(SqlState(*b"53300"), msg)
 }
 
+fn acquire_session_slot(
+    shared: &Shared,
+    io: &mut ConnIo,
+    branch: &pgarbor::BranchRef,
+    user: &str,
+) -> Option<crate::limits::ConnGuard> {
+    let tier = resolve_conn_tier(shared, branch, user);
+    match shared.sessions.try_acquire_with_tier(
+        shared.config.reserved_connections,
+        shared.config.superuser_reserved_connections,
+        tier,
+    ) {
+        Ok(permit) => Some(permit),
+        Err(reject) => {
+            inc_error(shared);
+            send_fatal(io, conn_reject_error(reject));
+            io.shutdown();
+            None
+        }
+    }
+}
+
 /// The fallible body of [`serve_connection`] (steps 1-10).
 pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     let conn_id = shared.next_conn_id();
@@ -511,19 +533,8 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         },
         None => (shared.config.branch_ref(), shared.config.branch_id),
     };
-    let tier = resolve_conn_tier(shared, &branch, &user);
-    let _session_permit = match shared.sessions.try_acquire_with_tier(
-        shared.config.reserved_connections,
-        shared.config.superuser_reserved_connections,
-        tier,
-    ) {
-        Ok(permit) => permit,
-        Err(reject) => {
-            inc_error(shared);
-            send_fatal(&mut io, conn_reject_error(reject));
-            io.shutdown();
-            return Ok(());
-        }
+    let Some(_session_permit) = acquire_session_slot(shared, &mut io, &branch, &user) else {
+        return Ok(());
     };
     if let (Some(check), Some(id)) = (&shared.config.branch_session_check, resolved_branch_id.as_ref())
         && let Err(error) = check(id)

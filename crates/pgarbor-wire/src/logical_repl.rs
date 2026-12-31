@@ -664,8 +664,13 @@ fn send_commits(
     let mut sent_any = false;
     for rec in commits {
         if LogicalChangeLog::exceeds_work_mem(&rec, work_mem) {
+            let size_bytes = if rec.encoded_bytes == 0 {
+                LogicalCommitRecord::compute_encoded_bytes(rec.origin.as_ref(), &rec.changes)
+            } else {
+                rec.encoded_bytes
+            };
             ctx.shared.db.server_log(&format!(
-                "LOG:  logical decoding commit exceeds logical_decoding_work_mem ({} bytes > {work_mem} bytes)", rec.encoded_bytes
+                "LOG:  logical decoding commit exceeds logical_decoding_work_mem ({size_bytes} bytes > {work_mem} bytes)"
             ));
         }
         let mut pending_rels: HashMap<RelId, PgOutputRelation> = HashMap::new();

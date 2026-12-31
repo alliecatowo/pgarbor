@@ -623,6 +623,24 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.listen = listen_hosts.iter().map(|h| pgarbor_wire::ListenAddr::Tcp { host: h.clone(), port }).collect();
     if let Some(dir) = &socket_dir { cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port }); }
     cfg.max_connections = max_connections;
+    if let Some(raw) = loaded.get("reserved_connections")
+        && let Ok(v) = raw.parse::<usize>()
+    {
+        cfg.reserved_connections = v;
+    }
+    if let Some(raw) = loaded.get("superuser_reserved_connections")
+        && let Ok(v) = raw.parse::<usize>()
+    {
+        cfg.superuser_reserved_connections = v;
+    } else if max_connections > 3usize.saturating_add(cfg.reserved_connections) {
+        cfg.superuser_reserved_connections = 3;
+    }
+    if let Some(raw) = loaded.get("authentication_timeout")
+        && let Some(def) = pgarbor::guc_def::find_def("authentication_timeout")
+        && let Ok(secs) = pgarbor::guc_value::parse_int(def, raw)
+    {
+        cfg.startup_timeout = std::time::Duration::from_secs(secs.max(1) as u64);
+    }
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
     apply_branch_routing(&mut cfg, &cli, &loaded)?;

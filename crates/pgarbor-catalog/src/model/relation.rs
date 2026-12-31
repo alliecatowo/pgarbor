@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 mod relation_col;
 
 pub use relation_col::*;
-use relation_col::default_true;
 
 /// View metadata (`relkind` 'v' / 'm').
 // CONTRACT

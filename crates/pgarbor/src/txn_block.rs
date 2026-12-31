@@ -420,7 +420,10 @@ impl Session {
         if committed_notifies > 0 && self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
             self.db.server_log(&format!("LOG:  {pid}: AtCommit_Notify: committed {committed_notifies} notification(s)"));
         }
-        self.revert_identity_with(!committed && wrote, |guc| guc.at_txn_end(committed))
+        let res = self.revert_identity_with(!committed && wrote, |guc| guc.at_txn_end(committed));
+        let tuning = self.plan_cache_guc_snapshot().commit_tuning();
+        self.db.engine().set_session_commit_tuning(self.handle.id(), tuning);
+        res
     }
 
     /// Run a GUC stack unwind and make the session act as the restored identity. When changes were

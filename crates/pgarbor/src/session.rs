@@ -289,7 +289,10 @@ impl Session {
 
     /// Give up a session that has run nothing for a client, leaving the temporary objects it found.
     pub(crate) fn abandon(&mut self) {
-        self.closed = true; self.clear_plan_cache();
+        self.db.engine().clear_session_synchronous_commit(self.handle.id());
+        self.db.engine().clear_session_commit_tuning(self.handle.id());
+        self.closed = true;
+        self.clear_plan_cache();
     }
 
     pub(crate) fn shutdown(&mut self) {

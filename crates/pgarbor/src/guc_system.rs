@@ -611,7 +611,9 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
 /// `db.inner.server`'s `reload_lock`.
 fn reload_server_settings_locked(db: &Database) -> Result<()> {
     let entries = db.engine().branches().auto_conf()?;
-    let parsed = parse_engine_sighup_settings(&entries, db.inner.default_wal_sync_method)?;
+    let mut combined: Vec<(String, String)> = entries.clone();
+    combined.extend(db.inner.opts.settings.iter().cloned());
+    let parsed = parse_engine_sighup_settings(&combined, db.inner.default_wal_sync_method)?;
     db.inner.server.install_with(entries, || {
         apply_engine_sighup_settings(&db.inner.engine, &parsed);
     });

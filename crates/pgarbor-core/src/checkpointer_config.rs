@@ -124,8 +124,9 @@ pub fn should_warn_frequent_checkpoint(elapsed_secs: u64, warning_secs: u64) -> 
     if warning_secs == 0 || elapsed_secs >= warning_secs {
         return None;
     }
+    let unit = if elapsed_secs == 1 { "second" } else { "seconds" };
     Some(format!(
-        "LOG:  checkpoints are occurring too frequently ({elapsed_secs} seconds apart)\n\
+        "LOG:  checkpoints are occurring too frequently ({elapsed_secs} {unit} apart)\n\
          HINT:  Consider increasing the configuration parameter \"max_wal_size\"."
     ))
 }
@@ -188,6 +189,12 @@ mod tests {
         assert_eq!(
             msg,
             "LOG:  checkpoints are occurring too frequently (7 seconds apart)\n\
+             HINT:  Consider increasing the configuration parameter \"max_wal_size\"."
+        );
+        let one = should_warn_frequent_checkpoint(1, 30).expect("singular warning expected");
+        assert_eq!(
+            one,
+            "LOG:  checkpoints are occurring too frequently (1 second apart)\n\
              HINT:  Consider increasing the configuration parameter \"max_wal_size\"."
         );
     }

@@ -215,7 +215,7 @@ impl Engine {
 
     /// Update the session-level `commit_delay` / `commit_siblings` tuning.
     pub fn set_session_commit_tuning(&self, id: SessionId, tuning: crate::group_commit::CommitTuning) {
-        if tuning == crate::group_commit::CommitTuning::default() {
+        if tuning.delay_us == 0 {
             if !self.has_session_commit_tuning.load(Ordering::Acquire) {
                 return;
             }

@@ -423,7 +423,7 @@ impl GroupCommit {
             let target = state.sync_target(now);
             if explicit_delay.is_some() {
                 let needed = tuning.siblings as usize;
-                return target > needed || minimum_active_backends(engine, sessions, needed);
+                return minimum_active_backends(engine, sessions, needed);
             }
             if target > 1 {
                 return batch_len < target;
