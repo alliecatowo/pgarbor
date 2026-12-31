@@ -438,12 +438,8 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
             l0_edges[my_base + j] = nb_id;
             l0_dists[my_base + j] = d;
         }
-        l0_len[idx_usize] = u8::try_from(chosen_buf.len()).map_err(|_| {
-            PgError::new(
-                SqlState::PROGRAM_LIMIT_EXCEEDED,
-                "HNSW layer-0 neighbor count exceeds u8 limit",
-            )
-        })?;
+        l0_len[idx_usize] = u8::try_from(chosen_buf.len())
+            .map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "HNSW layer-0 neighbor count exceeds u8 limit"))?;
         if m0 <= 126 {
             l0_sel_mask[idx_usize] = sel_mask;
             l0_tested_mask[idx_usize] = tested_mask;
