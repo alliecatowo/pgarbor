@@ -8,7 +8,7 @@ git archive HEAD -- app components lib public/arbor.png public/openapi.json work
 cp docs.json "$out/"
 cp public/console.png "$out/public/"
 mkdir -p "$out/public/runtime/demo/pkg"
-cp public/runtime/{engine,festival}.js "$out/public/runtime/"
+cp public/runtime/{engine,festival,benchmark}.js "$out/public/runtime/"
 cp public/runtime/workflows.json "$out/public/runtime/"
 cp public/runtime/demo/pkg/{pgarbor_wasm.js,pgarbor_wasm_bg.wasm} "$out/public/runtime/demo/pkg/"
 node "$out/lib/site-assets.mjs" pack

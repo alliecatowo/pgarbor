@@ -149,6 +149,11 @@ export default function Architecture() {
               compatibility. Use the free cloud preview for development data and
               run production checks on the database you deploy.
             </p>
+            <p>
+              <Link href="/benchmarks/">
+                Measure query latency in this browser →
+              </Link>
+            </p>
             <Link href="/trust/data/">
               Follow a query through the platform →
             </Link>

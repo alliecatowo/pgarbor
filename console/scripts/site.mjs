@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkBenchmark } from "./benchmark-check.mjs";
 import { checkHub } from "./hub-check.mjs";
 import { checkMigrationLab } from "./migration-lab.mjs";
 import { checkReference } from "./reference-check.mjs";
@@ -72,6 +73,7 @@ try {
       "teams",
       "enterprise",
       "developers",
+      "benchmarks",
       "reference",
       "features",
       "use-cases",
@@ -177,6 +179,7 @@ try {
           await expect(panel.locator('a[href$=".yml"]')).toHaveCount(3);
       }
       if (path === "developers") await checkHub(page, layout);
+      if (path === "benchmarks") await checkBenchmark(page, layout);
       if (path === "reference") await checkReference(page, layout);
       if (path === "status") {
         await checkStatusHistory(page, layout);

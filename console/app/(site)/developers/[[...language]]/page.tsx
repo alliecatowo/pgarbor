@@ -189,6 +189,13 @@ export default async function Developers(props: Props) {
             items={[
               [
                 "Local",
+                "ChartLine",
+                "Browser benchmarks",
+                "Compare three queries across two table sizes and export the timings.",
+                "/benchmarks/",
+              ],
+              [
+                "Local",
                 "Terminal",
                 "CLI & dashboard",
                 "Install the CLI, open a file and inspect branches in a local dashboard.",

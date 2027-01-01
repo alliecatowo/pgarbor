@@ -16,6 +16,7 @@ const files = [
   "public/runtime/demo/pkg/pgarbor_wasm.js",
   "public/runtime/engine.js",
   "public/runtime/festival.js",
+  "public/runtime/benchmark.js",
   "public/runtime/workflows.json",
   "public/console.png",
   "docs.json",
