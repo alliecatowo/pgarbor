@@ -822,6 +822,14 @@ export default function FreeWorkspace() {
               )}
             </>
           )}
+          <a
+            className="text-center text-xs underline"
+            href="/privacy/"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Privacy and service providers ↗
+          </a>
           <a className="text-center text-xs underline" href="/console/recovery">
             Check a backup without signing in
           </a>

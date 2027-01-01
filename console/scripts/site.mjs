@@ -81,6 +81,7 @@ try {
       "integrations",
       "agents",
       "limits",
+      "privacy",
       "security",
       "trust",
       "trust/data",
@@ -105,6 +106,34 @@ try {
         checkGuide(href);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
+      if (path === "privacy") {
+        const features = page.getByRole("group", { name: "Optional features" });
+        const flows = page.getByRole("region", { name: "Selected data flows" });
+        const download = page.getByRole("link", {
+          name: "Download selected flows",
+        });
+        await expect(flows.locator("article")).toHaveCount(2);
+        const options = features.getByRole("button");
+        await expect(options).toHaveCount(6);
+        for (const button of await options.all()) await button.click();
+        await expect(flows.locator("article")).toHaveCount(8);
+        for (const href of await flows
+          .locator('a[href^="/docs/"]')
+          .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href"))))
+          checkGuide(href);
+        await layout();
+        await features.getByRole("button", { name: "GitHub backups" }).click();
+        await expect(flows.locator("article")).toHaveCount(7);
+        const [file] = await Promise.all([
+          page.waitForEvent("download"),
+          download.click(),
+        ]);
+        expect(file.suggestedFilename()).toBe("pgarbor-data-flows.md");
+        const text = readFileSync(await file.path(), "utf8");
+        expect(text).toContain("Cloudflare");
+        expect(text).toContain("GitHub sign-in");
+        expect(text).not.toContain("GitHub backups");
+      }
       if (path === "limits") {
         const planner = page.getByRole("region", {
           name: "Daily request planner",

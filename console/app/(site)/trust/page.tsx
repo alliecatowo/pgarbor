@@ -26,6 +26,7 @@ export default function Trust() {
           <Link className="cta" href="/trust/data/">
             Trace a query
           </Link>
+          <Link href="/privacy/">Privacy &amp; providers →</Link>
           <Link href="/trust/deletion/">Export or delete your data →</Link>
         </div>
         <section className="chapter-copy">
