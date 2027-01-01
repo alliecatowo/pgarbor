@@ -190,6 +190,13 @@ export default async function Developers(props: Props) {
               [
                 "Local",
                 "Database",
+                "Import from PostgreSQL",
+                "Inspect a read-only snapshot and verify selected tables in a local file.",
+                "/docs/postgres/",
+              ],
+              [
+                "Local",
+                "Database",
                 "Import from SQLite",
                 "Copy selected tables into a new file and verify every row locally.",
                 "/docs/sqlite/",

@@ -22,9 +22,9 @@ export default function MigrationCheck() {
           in this tab.
         </p>
         <p className="lede">
-          <Link href="/docs/sqlite/">
-            Moving data from SQLite? Copy and verify a local snapshot →
-          </Link>
+          Copy and verify local data from{" "}
+          <Link href="/docs/postgres/">PostgreSQL</Link> or{" "}
+          <Link href="/docs/sqlite/">SQLite</Link>.
         </p>
         <Lab />
         <section className="chapter-copy">

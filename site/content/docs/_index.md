@@ -14,7 +14,7 @@ production workloads.
 
 [Try SQL in the browser](/demo/) · [Install the CLI](/docs/quickstart/) · [Start the local dashboard](/docs/dashboard/) · [Connect an agent](/docs/agents/)
 
-Already have data? [Import SQLite tables](/docs/sqlite/) or [load a CSV](/docs/playground/#import-your-own-csv).
+Already have data? Import tables from [PostgreSQL](/docs/postgres/) or [SQLite](/docs/sqlite/), or [load a CSV](/docs/playground/#import-your-own-csv).
 
 ## What it has today
 
