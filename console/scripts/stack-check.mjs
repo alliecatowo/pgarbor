@@ -680,6 +680,17 @@ try {
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 1280, height: 900 });
+    // Exercise the warning even when the expired attempts all fell in the prior month.
+    if (missing === "0") {
+      await expect(monthly.getByText(/Plan fit is unknown/)).toHaveCount(0);
+      await expect(sqlUsage.getByText(/no recorded outcome/)).toHaveCount(0);
+      await admin.query(
+        "INSERT INTO pga_events(team,project,actor,action,at) VALUES ($1,$2,'test','query-started',now())",
+        [team, project],
+      );
+      await monthly.getByRole("button", { name: "Refresh usage" }).click();
+      await expect(canopy).toContainText("1 unmeasured");
+    }
     await expect(monthly.getByText(/Plan fit is unknown/)).toBeVisible();
     await expect(sqlUsage.getByText(/no recorded outcome/)).toBeVisible();
     console.log(
