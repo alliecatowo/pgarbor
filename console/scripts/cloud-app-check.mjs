@@ -82,6 +82,18 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await page.getByLabel("Confirm limit password").fill(password);
   await click("Save daily limit");
   await expect(page.getByText("Daily limit 17", { exact: true })).toBeVisible();
+  const item = page.locator("article").filter({ hasText: "Daily limit 17" });
+  for (const verb of ["Pause", "Resume"]) {
+    await item.getByText(verb + " connection", { exact: true }).click();
+    await item.getByLabel("Confirm connection password").fill(password);
+    await click("Confirm " + verb.toLowerCase() + " connection");
+    await expect(
+      item.getByText(
+        verb === "Pause" ? "Resume connection" : "Pause connection",
+        { exact: true },
+      ),
+    ).toBeVisible();
+  }
   await page.keyboard.press("Escape");
   await expect(
     page.getByText("0 / 17 requests today", { exact: true }),

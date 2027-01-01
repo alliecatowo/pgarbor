@@ -86,9 +86,11 @@ db.exec(`
  INSERT INTO sql_key(owner,id,writable,digest,branch_name,daily_limit,daily_used,usage_day,expires) VALUES
  ('alice','hidden-a',0,'a','Private',3,4,date('now'),unixepoch()+600),
  ('alice','hidden-b',0,'b','Private',5,5,date('now','-1 day'),unixepoch()+600),
+ ('alice','hidden-paused',0,'paused','Private',2,2,date('now'),unixepoch()+600),
  ('alice','hidden-c',0,'c','Private',NULL,50,date('now'),unixepoch()+600),
  ('alice','hidden-d',0,'d','Private',1,1,date('now'),unixepoch()),
  ('bob','hidden-e',0,'e','Other',1,1,date('now'),unixepoch()+600);
+ UPDATE sql_key SET paused_at=unixepoch() WHERE id='hidden-paused';
  INSERT INTO cloud_preview(owner,id,name,source_revision,image,expires) VALUES
  ('alice','test-preview','Private',1,x'01',unixepoch()+600);
  INSERT INTO preview_sql_key(preview,id,writable,digest,branch_name,daily_limit,daily_used,usage_day,expires) VALUES

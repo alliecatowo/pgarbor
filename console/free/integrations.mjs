@@ -17,6 +17,11 @@ export async function integrations(request, env, auth, session) {
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
       !(
+        ((data?.action === "pause-app" || data?.action === "resume-app") &&
+          uuid(data.id) &&
+          (data.preview === null || uuid(data.preview)) &&
+          Number.isSafeInteger(data.version) &&
+          data.version >= 0) ||
         (data?.action === "limit" &&
           uuid(data.id) &&
           (data.preview === null || uuid(data.preview)) &&
@@ -36,16 +41,30 @@ export async function integrations(request, env, auth, session) {
     const guard =
       "EXISTS(SELECT 1 FROM workspace w JOIN session s ON s.userId=w.owner WHERE w.owner=? AND w.revision=? AND s.id=?)";
     const args = [owner, revision, session.session.id];
-    if (data.action === "limit") {
-      // Never reissue a credential or reset its UTC counter. Compare the limit
-      // displayed to the owner so another tab cannot overwrite a newer value.
+    if (["limit", "pause-app", "resume-app"].includes(data.action)) {
+      // Compare the state reviewed by this owner. Neither operation reissues
+      // a credential, extends its lifetime or resets its UTC counter.
+      const limit = data.action === "limit";
+      const resume = data.action === "resume-app";
+      const assignment = limit
+        ? "daily_limit=?"
+        : "access_version=access_version+1, paused_at=" +
+          (resume ? "NULL" : "unixepoch()");
       const grant =
-        "id=? AND branch_name IS NOT NULL AND expires>unixepoch() AND daily_limit IS ?";
-      const values = [data.limit, data.id, data.previous, owner];
+        "id=? AND expires>unixepoch() AND " +
+        (limit
+          ? "branch_name IS NOT NULL AND daily_limit IS ?"
+          : "access_version=? AND " +
+            (resume
+              ? "paused_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM integration_pause WHERE owner=?)"
+              : "paused_at IS NULL"));
+      const values = limit
+        ? [data.limit, data.id, data.previous, owner]
+        : [data.id, data.version, ...(resume ? [owner] : []), owner];
       const updated = await (
         data.preview
           ? sql(
-              `UPDATE preview_sql_key SET daily_limit=? WHERE ${grant}
+              `UPDATE preview_sql_key SET ${assignment} WHERE ${grant}
            AND preview IN (SELECT id FROM live_preview WHERE owner=? AND id=?)
            AND ${guard} RETURNING id`,
               ...values,
@@ -53,7 +72,7 @@ export async function integrations(request, env, auth, session) {
               ...args,
             )
           : sql(
-              `UPDATE sql_key SET daily_limit=? WHERE ${grant} AND owner=? AND ${guard} RETURNING id`,
+              `UPDATE sql_key SET ${assignment} WHERE ${grant} AND owner=? AND ${guard} RETURNING id`,
               ...values,
               ...args,
             )
@@ -97,9 +116,9 @@ function inventory(sql, owner) {
     sql("SELECT id,started FROM integration_pause WHERE owner=?", owner),
     sql(
       `SELECT k.id,k.writable,k.branch_name,k.vercel,k.expires,k.last_read,
-      k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END AS used_today,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
+      k.paused_at,k.access_version,k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END AS used_today,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
      UNION ALL SELECT k.id,k.writable,k.branch_name,k.vercel,min(k.expires,p.expires),k.last_read,
-      k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
+      k.paused_at,k.access_version,k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
       owner,
       owner,
     ),
@@ -164,7 +183,15 @@ export async function accessReview(db, owner) {
   const snapshot = project.results[0];
   if (!snapshot) return empty(404);
   const grants = [];
-  function add(group, principal, access, scope, expires = null, save = false) {
+  function add(
+    group,
+    principal,
+    access,
+    scope,
+    expires = null,
+    save = false,
+    paused = false,
+  ) {
     grants.push({
       group,
       principal,
@@ -172,7 +199,7 @@ export async function accessReview(db, owner) {
       scope,
       expires,
       save,
-      paused: group !== "People" && !!state.results.length,
+      paused: paused || (group !== "People" && !!state.results.length),
     });
   }
   for (const m of people.results) {
@@ -223,10 +250,12 @@ export async function accessReview(db, owner) {
       "Apps",
       name + " · " + k.id.slice(0, 8),
       (k.writable ? "Can save" : "Discard only") +
-        (k.daily_limit == null ? "" : " · Daily limit " + k.daily_limit),
+        (k.daily_limit == null ? "" : " · Daily limit " + k.daily_limit) +
+        (k.paused_at ? " · Individually paused" : ""),
       target + " · " + (k.branch_name || "All branches"),
       k.expires,
       !!k.writable,
+      !!k.paused_at,
     );
   }
   for (const row of monitoring.results)

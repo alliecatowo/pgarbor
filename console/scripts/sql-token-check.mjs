@@ -292,6 +292,8 @@ assert.equal((await limits({ ...update, password: "wrong" })).status, 403);
 db.exec(
   "SAVEPOINT limit_owner;DELETE FROM workspace WHERE owner='bob';INSERT INTO workspace(owner,name,revision,image) VALUES('bob','Other',1,x'01');INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES('other',4102444800000,'other',0,0,'bob')",
 );
+const halt = { action: "pause-app", id: third.id, preview: null, version: 0 };
+assert.equal((await limits(halt, 1, "bob", "other")).status, 409);
 assert.equal((await limits(update, 1, "bob", "other")).status, 409);
 db.exec("ROLLBACK TO limit_owner; RELEASE limit_owner");
 assert.equal((await limits(update, 2)).status, 409);
@@ -303,6 +305,56 @@ assert.equal(
 const inventory = async (id) =>
   (await (await limits()).json()).apps.find((a) => a.id === id);
 assert.equal((await inventory(cap.id)).used_today, 2);
+assert.equal((await limits({ ...halt, version: "0" })).status, 400);
+assert.equal((await limits(halt, 2)).status, 409);
+assert.equal((await limits({ ...halt, password: "wrong" })).status, 403);
+assert.equal((await limits(halt)).status, 204);
+assert.equal((await limits(halt)).status, 409);
+const beforeDenied = used();
+assert.equal((await query(third.token)).status, 401);
+assert.equal((await inspect(third.token)).status, 401);
+assert.equal(used(), beforeDenied);
+for (const view of [
+  "metered_sql_key",
+  "authorized_sql_key",
+  "enabled_sql_key",
+  "active_sql_key",
+])
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM " + view + " WHERE id=?").get(third.id)
+      .n,
+    0,
+  );
+assert(
+  (await (await accessReview(env.DB, "eve")).json()).grants.some(
+    (g) => g.paused && g.access.includes("Individually paused"),
+  ),
+);
+assert.equal((await inspect(cap.token)).status, 200);
+const restart = { ...halt, action: "resume-app", version: 1 };
+assert.equal((await limits(restart)).status, 204);
+const originalCompute = env.COMPUTE.query;
+env.COMPUTE.query = async () => {
+  assert.equal((await limits({ ...halt, version: 2 })).status, 204);
+  assert.equal((await limits(restart)).status, 409);
+  assert.equal((await limits({ ...restart, version: 3 })).status, 204);
+  return { image: Uint8Array.of(42), results: [] };
+};
+assert.equal((await query(third.token, save)).status, 401);
+env.COMPUTE.query = originalCompute;
+assert.equal(
+  db.prepare("SELECT revision FROM workspace WHERE owner='eve'").get().revision,
+  1,
+);
+assert.equal((await inspect(third.token)).status, 200);
+assert.equal(
+  db
+    .prepare(
+      "SELECT count(*) n FROM security_event WHERE owner='eve' AND action LIKE 'Project SQL connection %'",
+    )
+    .get().n,
+  4,
+);
 assert.equal((await limits(update)).status, 204);
 assert.equal((await limits({ ...update, limit: 4 })).status, 409);
 assert.equal((await inventory(cap.id)).daily_limit, 3);
@@ -405,9 +457,22 @@ assert.equal((await limits({ ...trialChange, preview: null })).status, 409);
 db.exec(
   "INSERT INTO integration_pause(owner,id) VALUES('eve',lower(hex(randomblob(16))))",
 );
+const pausePreview = {
+  action: "pause-app",
+  id: trial.id,
+  preview: p,
+  version: 0,
+};
+const resumePreview = { ...pausePreview, action: "resume-app", version: 1 };
+assert.equal((await limits({ ...pausePreview, preview: sibling })).status, 409);
+assert.equal((await limits(pausePreview)).status, 204);
+assert.equal((await limits(resumePreview)).status, 409);
 assert.equal((await limits(trialChange)).status, 204);
 assert.equal((await query(trial.token)).status, 401);
 db.exec("DELETE FROM integration_pause WHERE owner='eve'");
+assert.equal((await query(trial.token)).status, 401);
+assert((await inventory(trial.id)).paused_at);
+assert.equal((await limits(resumePreview)).status, 204);
 assert.equal((await inventory(trial.id)).used_today, 1);
 assert.equal((await query(trial.token)).status, 200);
 assert.equal(

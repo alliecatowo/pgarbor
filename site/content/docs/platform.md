@@ -313,6 +313,14 @@ Branch creation, snapshot creation and recovery each save the project immediatel
 
 Each account has 120 Cloud SQL requests per UTC day. Opening the editor loads the branch list and consumes one request. Failed executions also count. The browser editor remains available after the cap. Each batch has a 500 ms CPU budget, 8,192 characters of SQL and up to 16 statement results. The engine returns at most 100 rows per result and rejects large responses before saving. Keep the saved file under 1 MiB. This preview has no persistent Postgres network endpoint.
 
+### Pause one SQL connection
+
+If a deploy starts flooding your database, open **Projects → Integrations** in the [console](/console). Match the connection ID from [App connections](#find-a-noisy-app) to the project or preview. Check the branch and permissions before you act.
+
+1. Select **Pause connection**, enter your PGArbor password and confirm. Look for **Connection paused since**. New requests using that token or Vercel grant return HTTP 401. Other apps keep running.
+2. Fix the client and check [security history](#review-security-history). Pausing keeps the grant, its daily usage and its original expiration. If the credential might have leaked, revoke it and issue a replacement.
+3. Choose **Resume connection** and confirm your password. The same credential works again if still valid. If the whole project is paused, resume project integrations first. Refresh access if someone changed the connection in another tab.
+
 ### Pause integrations during an incident
 
 Open **Projects → Integrations** in the [console](/console) to review external access to your saved project. Compare token prefixes, permissions, last use and expiry. Vercel entries identify the team, project and any pinned preview deployment. GitHub entries show repository permissions and the latest confirmed backup upload. The panel never displays a bearer token.
@@ -320,7 +328,7 @@ Open **Projects → Integrations** in the [console](/console) to review external
 1. **Contain access.** Select **Pause integrations**, enter your PGArbor password and choose **Confirm pause**. Look for **Paused since**. The pause persists across sign-outs and new saves. If the project changed, reload Projects and check the status before trying again.
 2. **Review credentials.** Revoke suspect SQL tokens, Vercel grants and monitoring tokens in the panel. Check **GitHub Actions** and **Back up & verify** for repository and backup access. Revoking a repository deletes its linked PR previews. Download any previews you need first. You can replace grants during a pause.
 3. **Review people separately.** Check [security history](#review-security-history) for unfamiliar access changes. Browser sessions and team access remain active. Check **Account security** for unfamiliar sessions and sign-in methods. Inspect **Organizations & teams** for unexpected members. If needed, [reset your password](#recover-a-forgotten-password). Password changes alone leave integrations configured.
-4. **Restore access.** Choose **Refresh access**. Confirm each remaining grant, select **Resume integrations** and enter your password. A new grant added after your review requires another refresh. All unexpired grants resume together. Revoked grants stay revoked.
+4. **Restore access.** Choose **Refresh access**. Confirm each remaining grant, select **Resume integrations** and enter your password. A new grant added after your review requires another refresh. Unexpired grants resume together except for individually paused SQL connections. Revoked grants stay revoked.
 
 | During a pause | What to expect |
 | --- | --- |
@@ -782,7 +790,7 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 **Rotate every 30 days.** Create a second token, replace the file, run `mise run cloud-monitor` again and refresh the token list to verify a new scrape before revoking the first. Revocation and project deletion stop future reads. The starter keeps samples in memory. Recreating containers or running `mise run cloud-monitor down` clears that history.
 
-**Watch connection limits.** Grafana plots two counts. `pgarbor_cloud_capped_apps` counts unexpired single-branch connections with individual caps across the project and live previews. `pgarbor_cloud_exhausted_apps` counts those at or above their limit today in UTC. An app can be out of requests even when the account still has capacity. These metrics omit connection IDs and branch names. Check [App connections](#find-a-noisy-app) to investigate. Refresh the local monitor configuration or replace an older downloaded health workflow to receive the new alert.
+**Watch connection limits.** Grafana plots two counts. `pgarbor_cloud_capped_apps` counts unexpired single-branch connections with individual caps across the project and live previews. Both counts exclude individually paused apps. `pgarbor_cloud_exhausted_apps` counts those at or above their limit today in UTC. An app can be out of requests even when the account still has capacity. These metrics omit connection IDs and branch names. Check [App connections](#find-a-noisy-app) to investigate. Refresh the local monitor configuration or replace an older downloaded health workflow to receive the new alert.
 
 **Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
 

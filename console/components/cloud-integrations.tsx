@@ -16,6 +16,8 @@ import {
 type Token = { id: string; expires: number; last_read: number | null };
 type Grant = Token & {
   writable: number;
+  paused_at: number | null;
+  access_version: number;
   daily_limit: number | null;
   used_today: number;
   branch_name: string | null;
@@ -291,11 +293,13 @@ export function CloudIntegrations({
                 <strong>
                   {info.pause
                     ? "Paused since " + date(info.pause.started)
-                    : "External access enabled"}
+                    : info.apps.some((a) => a.paused_at)
+                      ? "Some apps paused"
+                      : "External access enabled"}
                 </strong>
                 <p>
                   {info.pause
-                    ? "Review every grant before resuming. All unexpired grants will work again, including any added while paused."
+                    ? "Review every grant before resuming. Individually paused apps stay paused. Other unexpired grants resume, including those added during the pause."
                     : "Pause apps, GitHub jobs, scheduled backups and monitoring without deleting grants or previews. Expiration clocks keep running."}
                 </p>
                 {!action ? (
@@ -430,6 +434,77 @@ export function CloudIntegrations({
                             : "All branches"}{" "}
                           · {app.writable ? "Read and save" : "Read only"}
                         </p>
+                      )}
+                      {app && app.access_version != null && (
+                        <div
+                          key={app.access_version}
+                          className="grid gap-2 break-normal"
+                        >
+                          {app.paused_at && (
+                            <strong className="text-amber-800 dark:text-amber-300">
+                              Connection paused since {date(app.paused_at)}
+                            </strong>
+                          )}
+                          {app.paused_at && info.pause ? (
+                            <p>
+                              Resume project integrations first. This connection
+                              will stay paused.
+                            </p>
+                          ) : (
+                            <details>
+                              <summary className="cursor-pointer font-semibold">
+                                {app.paused_at
+                                  ? "Resume connection"
+                                  : "Pause connection"}
+                              </summary>
+                              <form
+                                className="mt-2 grid gap-2"
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  const form = new FormData(
+                                    event.currentTarget,
+                                  );
+                                  event.currentTarget.reset();
+                                  void sync({
+                                    path: "integrations",
+                                    method: "POST",
+                                    appGrant: true,
+                                    data: {
+                                      action: app.paused_at
+                                        ? "resume-app"
+                                        : "pause-app",
+                                      id: app.id,
+                                      preview: app.preview,
+                                      version: app.access_version,
+                                      password: form.get("password"),
+                                    },
+                                  });
+                                }}
+                              >
+                                <p>
+                                  {app.paused_at
+                                    ? "The same credential will work again with its existing permissions, expiry and daily usage."
+                                    : "Stop requests from this app only. Revoke the credential instead if it may have leaked."}
+                                </p>
+                                <label>
+                                  Confirm connection password
+                                  <Input
+                                    type="password"
+                                    name="password"
+                                    required
+                                    autoComplete="current-password"
+                                    disabled={busy || action}
+                                  />
+                                </label>
+                                <Button type="submit" disabled={busy || action}>
+                                  {app.paused_at
+                                    ? "Confirm resume connection"
+                                    : "Confirm pause connection"}
+                                </Button>
+                              </form>
+                            </details>
+                          )}
+                        </div>
                       )}
                       {app && app.used_today != null && (
                         <RequestLimit
