@@ -19,6 +19,7 @@ export async function checkStarters(page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     page.viewportSize().width,
   );
+  await checkComparisons(page);
   await page.goto("/templates");
   for (const [name, action, initial, changed] of [
     [
@@ -94,4 +95,78 @@ export async function checkStarters(page) {
       "download, preview change, SQL link and main isolation passed",
     );
   }
+}
+
+export async function checkComparisons(page) {
+  const layout = async () =>
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(page.viewportSize().width);
+  for (const product of ["Supabase", "Turso", "SQLite", "Neon"]) {
+    const link = page.getByRole("link", {
+      name: "PGArbor vs " + product,
+      exact: false,
+    });
+    await link.click();
+    await expect(page.locator("h1")).toHaveText("PGArbor vs " + product);
+    await layout();
+  }
+  const panel = page.getByRole("region", { name: "Branch experiment" });
+  const run = async (expected) => {
+    await panel.getByRole("button", { name: "Run both branches" }).click();
+    await expect(panel.getByLabel("main revenue")).toHaveText("$180", {
+      timeout: 35000,
+    });
+    await expect(panel.getByLabel("preview revenue")).toHaveText(expected);
+    await layout();
+  };
+  await run("$240");
+  await panel.getByRole("slider").press("ArrowLeft");
+  await expect(panel.getByLabel("preview revenue")).toHaveText("—");
+  await run("$225");
+  const save = async (name) => {
+    const [file] = await Promise.all([
+      page.waitForEvent("download"),
+      panel.getByText(name).click(),
+    ]);
+    return readFile(await file.path());
+  };
+  const baseline = (await save("Download baseline SQL")).toString();
+  expect(baseline).toContain("CREATE TABLE plans");
+  expect(baseline).not.toContain("UPDATE plans");
+  expect((await save("Download preview SQL")).toString()).toContain(
+    "monthly_usd = 15",
+  );
+  const file = await save("Download both branches");
+  const prices = await page.evaluate(async (encoded) => {
+    const worker = new Worker("/runtime/engine.js", { type: "module" });
+    const send = (job) =>
+      new Promise((resolve, reject) => {
+        worker.onerror = () => reject(Error("worker error"));
+        worker.onmessage = ({ data }) =>
+          data.error ? reject(Error(data.error)) : resolve(data);
+        worker.postMessage(job);
+      });
+    try {
+      await send({
+        image: Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)).buffer,
+      });
+      const result = [];
+      for (const branch of ["main", "preview"]) {
+        const report = await send({
+          branch,
+          sql: "SELECT monthly_usd FROM plans WHERE name = 'Team'",
+        });
+        result.push(report.results[0].rows[0][0]);
+      }
+      return result;
+    } finally {
+      worker.terminate();
+    }
+  }, file.toString("base64"));
+  expect(prices).toEqual(["12", "15"]);
+  console.log(
+    page.viewportSize().width,
+    "Comparison links, dynamic prices, SQL fixtures and re-opened branch file passed",
+  );
 }
