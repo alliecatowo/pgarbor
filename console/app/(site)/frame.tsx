@@ -79,6 +79,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/trust/data/">Data flow</Link>
           <Link href="/trust/deletion/">Export and deletion</Link>
           <Link href="/status/">Service status</Link>
+          <Link href="/limits/">Cloud limits</Link>
           <Link href="/support/">Support</Link>
           <a href={repo + "/blob/main/LICENSING.md"}>License</a>
           <a href={repo + "/issues"}>Issues</a>
