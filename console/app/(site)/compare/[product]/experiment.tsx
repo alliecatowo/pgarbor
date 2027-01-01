@@ -10,8 +10,8 @@ const sqlLink = (sql: string) =>
   "data:text/plain;charset=utf-8," + encodeURIComponent(sql + "\n");
 type Run = { main: string; preview: string; image: ArrayBuffer };
 
-export function Experiment() {
-  const [price, setPrice] = useState(16);
+export function Experiment({ initialPrice = 16 }: { initialPrice?: number }) {
+  const [price, setPrice] = useState(initialPrice);
   const [run, setRun] = useState<Run>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
