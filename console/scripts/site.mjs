@@ -79,6 +79,8 @@ try {
       "features",
       "use-cases",
       "integrations",
+      "agents",
+      "security",
       "trust",
       "trust/data",
       "trust/deletion",
@@ -102,6 +104,33 @@ try {
         checkGuide(href);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
+      if (path === "agents") {
+        const clients = page.getByRole("group", { name: "MCP client" });
+        for (const [name, key, config] of [
+          ["Claude Code", "claude", ".mcp.json"],
+          ["Cursor", "cursor", ".cursor/mcp.json"],
+          ["VS Code", "vscode", ".vscode/mcp.json"],
+          ["Windsurf", "windsurf", "windsurf/mcp_config.json"],
+          ["Codex", "codex", ".codex/config.toml"],
+        ]) {
+          await clients.getByRole("button", { name, exact: true }).click();
+          await expect(page.locator("#connect pre")).toHaveText(
+            "pgarbor mcp review.pga --read-only --setup " + key,
+          );
+          await expect(page.locator("#connect")).toContainText(config);
+          await layout();
+        }
+        await page.locator("main summary").click();
+        await expect(page.getByText(/Tree 1 went/)).toBeVisible();
+      }
+      if (path === "security") {
+        await expect(
+          page.getByRole("link", { name: /Start a private report/ }),
+        ).toHaveAttribute(
+          "href",
+          "https://github.com/alliecatowo/pgarbor/security/advisories/new",
+        );
+      }
       if (path === "faq") {
         for (const question of await page.locator("main summary").all())
           await question.click();

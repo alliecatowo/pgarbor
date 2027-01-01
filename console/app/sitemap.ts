@@ -14,6 +14,8 @@ export default function sitemap() {
     "/templates/",
     "/use-cases/",
     "/integrations/",
+    "/agents/",
+    "/security/",
     "/trust/",
     "/trust/data/",
     "/trust/deletion/",
