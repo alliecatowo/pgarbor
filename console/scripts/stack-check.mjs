@@ -607,10 +607,17 @@ try {
       String(interrupted.events[0].ms),
     );
     expect(afterStop.failed_sql_runs).toBe("2");
-    await expect(
-      sqlUsage.locator("li").filter({ hasText: "Canopy" }),
-    ).toContainText(
-      "1 disconnected · " + afterStop.unmeasured_sql_runs + " unmeasured · ",
+    // During the first 61 minutes of a month there are no synthetic runs
+    // in this statement. The project row omits the zero unmeasured count.
+    const canopy = sqlUsage.locator("li").filter({ hasText: "Canopy" });
+    const missing = afterStop.unmeasured_sql_runs;
+    expect(["0", "25"]).toContain(missing);
+    await expect(canopy).toContainText(
+      afterStop.sql_runs +
+        " runs · 2 failed · 1 disconnected · " +
+        (missing === "0" ? "" : missing + " unmeasured · ") +
+        BigInt(afterStop.measured_sql_ms).toLocaleString("en-US") +
+        " ms",
     );
     expect(
       await sqlUsage.evaluate((el) => el.scrollWidth <= el.clientWidth),
