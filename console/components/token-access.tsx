@@ -371,6 +371,32 @@ export default function TokenAccess({
                         </a>{" "}
                         before sending SQL. The ID alone cannot connect.
                       </p>
+                      {!k.vercel && !k.writable && k.branch_name && (
+                        <div className="grid gap-2 rounded-lg border p-3">
+                          <strong>Connect an AI assistant</strong>
+                          <p>
+                            From a trusted PGArbor checkout, run{" "}
+                            <code>mise run cloud-mcp</code> once. Then print
+                            your client configuration.
+                          </p>
+                          {["codex", "claude"].map((host) => (
+                            <code
+                              className="block break-all select-all text-xs"
+                              key={host}
+                            >
+                              mise run cloud-mcp -- {host} {k.id}
+                            </code>
+                          ))}
+                          <a
+                            className="underline"
+                            href="/docs/agents/#inspect-a-cloud-branch"
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Configure the token and inspect this branch ↗
+                          </a>
+                        </div>
+                      )}
                       <p>
                         Set{" "}
                         <code>

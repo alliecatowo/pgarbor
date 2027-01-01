@@ -1,0 +1,12 @@
+{
+  "name": "@pgarbor/cloud-mcp",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "license": "PolyForm-Small-Business-1.0.0",
+  "engines": { "node": ">=22.12" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}

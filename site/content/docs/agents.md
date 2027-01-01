@@ -5,6 +5,35 @@ weight = 17
 
 Give an agent a disposable database to inspect. The [plugin](https://github.com/alliecatowo/pgarbor/tree/main/plugins/pgarbor) includes a local MCP server and two skills. The server accepts one file selected by the host. Your model provider can see query results. Use synthetic data.
 
+## Inspect a Cloud branch
+
+The optional Cloud MCP server runs separately from the local file plugin. Use a trusted checkout and synthetic data. An assistant can read data from the authorized database and send results to its model provider. A branch selector does not redact sensitive rows.
+
+1. In **Projects → Connect an app**, create a static token for one branch with changes discarded. You can also use a private preview connection. Save the token in your secret manager. Under **Verify connection**, copy the full grant ID. A writable token or an all-branch token will be rejected.
+2. In the repository root, use mise to install the locked dependencies and run the offline tests. Then print the configuration for your host. Replace `GRANT_ID` with the ID, never the token.
+
+```sh
+mise run cloud-mcp
+mise run cloud-mcp -- codex GRANT_ID
+mise run cloud-mcp -- claude GRANT_ID
+```
+
+3. Merge the Codex output into [config.toml](https://developers.openai.com/codex/mcp/) or the Claude Code entry into a trusted [MCP configuration](https://code.claude.com/docs/en/mcp). Review the absolute paths. Regenerate after moving the checkout or changing Node versions. Keep machine-specific files out of version control.
+4. Supply `PGARBOR_MCP_TOKEN` through the host’s secret environment and restart the host. Keep shell and file tools away from that environment. Never paste the token into a prompt, config file or command argument. The server ignores `PGARBOR_SQL_TOKEN` and connects only to PGArbor Cloud.
+5. Ask the agent to call `pgarbor_cloud_connection`. Compare the grant ID, project or preview target, branch and revision with the console. Then ask for `pgarbor_cloud_query` with the returned revision. This example assumes revision 7.
+
+```json
+{
+  "revision": 7,
+  "sql": "SELECT table_name FROM information_schema.tables WHERE table_schema = $1::text ORDER BY table_name LIMIT 10",
+  "params": ["public"]
+}
+```
+
+The server checks the grant again before each batch. If the revision moves, inspect again before retrying. Queries run against a disposable copy. SQL can modify that copy within the batch, but the server never requests a save. Each admitted batch consumes one request, even if its response exceeds the MCP limit of 32 KiB. Select fewer rows or columns if needed.
+
+Revoke the token in Projects when finished. Revocation blocks new queries. Results already shared with an assistant can remain in its history. Remove the host configuration and secret when you disconnect.
+
 ## Connect a file
 
 [Install the CLI](/docs/quickstart/) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and save its absolute path.
