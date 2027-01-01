@@ -211,6 +211,12 @@ try {
     () => check(false, true, true),
     () =>
       check(false, false, true, {
+        name: "app",
+        alert: "PGArborAppBudget",
+        message: /daily SQL limit/,
+      }),
+    () =>
+      check(false, false, true, {
         name: "slow",
         alert: "PGArborSlowCompute",
         message: /Compute p95/,

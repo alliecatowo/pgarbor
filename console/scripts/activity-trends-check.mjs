@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import {
+  connectionActivity,
   healthSignals,
   inCondition,
   incidentReport,
@@ -127,3 +128,31 @@ assert.deepEqual(signals(Array(4).fill(event(-1, "ok", 2001))), []);
 assert.deepEqual(signals(Array(5).fill(event(-1, "ok", 2000))), []);
 assert.deepEqual(signals(Array(5).fill(event(-1, "ok", 2001))), ["slow"]);
 assert.equal(inCondition(event(-900, "failed"), midnight, "failed"), false);
+
+const apps = connectionActivity([
+  { ...event(0, "pending", null), source: "api", client: "same-id-1" },
+  { ...event(1, "ok", 12), source: "api", client: "same-id-1" },
+  {
+    ...event(2, "failed", 4),
+    source: "api",
+    client: "same-id-2",
+    preview: "pr-3",
+    repository: "shop/web",
+  },
+  { ...event(3, "failed", 1), source: "github", client: "same-id-1" },
+  { ...event(4, "ok", 9), source: "api" },
+]);
+assert.deepEqual(
+  apps.map(({ id, target, requests, failed, completed, p95 }) => [
+    id,
+    target,
+    requests,
+    failed,
+    completed,
+    p95,
+  ]),
+  [
+    ["same-id-2", "Preview · shop/web · pr-3", 1, 1, 1, 4],
+    ["same-id-1", "Project", 2, 0, 1, 12],
+  ],
+);

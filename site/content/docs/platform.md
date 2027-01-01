@@ -744,6 +744,12 @@ For new GitHub SQL requests, follow the run link to open the exact attempt in Gi
 
 **Export JSON** retains the repository, run, attempt and revision. **Download report** omits those fields. Earlier activity has no run link. A job rejected before admission, including a stale revision, has no SQL event. Check the workflow log in GitHub.
 
+#### Find a noisy app
+
+Open **Activity → App connections** after an app or agent runs Cloud SQL. Connections with errors appear first. Match the beginning of the ID with **Projects → Integrations**. Select a connection to reset other filters and scope the chart, request list and incident report to its full ID. Select **Errors only** to narrow the report. **All apps** keeps the other filters. **Reset filters** brings back all sources.
+
+The breakdown covers the retained log, including activity from revoked connections. Pending requests count toward volume and stay out of error counts. The incident report omits connection IDs. **Export JSON** still includes the entire retained log. A rejected request at a daily limit never reaches SQL execution, so check **Integrations** for current counters and limits.
+
 #### Investigate a slow or failed request
 
 For a query you just ran in the project’s Cloud SQL editor, choose **Activity → Find this tab’s last run**. The shortcut follows the last run in that tab, even if another app has queried the database since then.
@@ -776,11 +782,13 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 **Rotate every 30 days.** Create a second token, replace the file, run `mise run cloud-monitor` again and refresh the token list to verify a new scrape before revoking the first. Revocation and project deletion stop future reads. The starter keeps samples in memory. Recreating containers or running `mise run cloud-monitor down` clears that history.
 
+**Watch connection limits.** Grafana plots two counts. `pgarbor_cloud_capped_apps` counts unexpired single-branch connections with individual caps across the project and live previews. `pgarbor_cloud_exhausted_apps` counts those at or above their limit today in UTC. An app can be out of requests even when the account still has capacity. These metrics omit connection IDs and branch names. Check [App connections](#find-a-noisy-app) to investigate. Refresh the local monitor configuration or replace an older downloaded health workflow to receive the new alert.
+
 **Use your own infrastructure.** Copy the [Prometheus job, Grafana dashboard and alert rules](https://github.com/alliecatowo/pgarbor/tree/main/console/ops/hosted) or use the OpenTelemetry Collector Contrib configuration with `PGARBOR_OTLP_ENDPOINT` set to your TLS OTLP gRPC destination. Mount a readable token at `/run/secrets/metrics_token`. Use a separate token for each collector. Send a bearer header over HTTPS to `https://pgarbor.vercel.app/api/free/metrics` without browser cookies, origin or query parameters. A 401 means the token is missing or invalid. A 429 means slow down. Allow at least 15 seconds between reads and prefer one minute.
 
 ### Send metrics to Datadog
 
-Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 25 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
+Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 27 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
 
 The [relay configuration](https://github.com/alliecatowo/pgarbor/blob/main/console/ops/hosted/datadog.yaml) allows project health, backup and token timing, storage, and account usage. It strips metric labels and sets the service name to `pgarbor-cloud`. Pick a unique, opaque alias for each project. Avoid customer names and personal data. SQL, row values, branch names and repository names stay out of this feed.
 
@@ -824,13 +832,14 @@ To rotate, replace the secret with a new token and verify a successful read befo
 
 ### Send alerts to Slack or a webhook
 
-The local monitor evaluates ten rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
+The local monitor evaluates eleven rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
 
 | Alert | When it fires | First check |
 |---|---|---|
 | Scrape failed | Two minutes without a successful scrape | Check network access and token revocation. |
 | Token expiring | Less than three days left | Rotate the token and verify the new scrape. |
 | Daily budget | At least 90% used | Check **Usage** before launching more jobs. |
+| App budget | At least one active connection has reached its daily SQL limit | Check retries and [adjust its limit](#set-a-daily-connection-limit) if appropriate. |
 | Compute interrupted | An unavailable or unconfirmed request in the last 15 minutes persists in the metrics for a minute | Check the latest save before retrying a write. |
 | Repeated failures | At least five failed requests in 15 minutes for a full minute | Open **Activity → Errors only** and inspect recent changes. |
 | Slow compute | Compute p95 above two seconds across at least five timed calls in 15 minutes, sustained for a minute | Inspect slow requests in **Activity**. Timings cover compute only. |

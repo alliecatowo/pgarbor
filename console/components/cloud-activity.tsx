@@ -2,6 +2,7 @@
 "use client";
 import { ActivityChart } from "./activity-chart";
 import {
+  connectionActivity,
   incidentReport,
   matchesRequest,
   type RunContext,
@@ -80,6 +81,7 @@ export default function CloudActivity({
   const [busy, lock] = useState(false);
   const [errorsOnly, filter] = useState(false);
   const [selected, select] = useState<number>();
+  const [connection, pickConnection] = useState("");
   const [source, chooseSource] = useState("");
   const [search, find] = useState("");
   const [order, sortBy] = useState("recent");
@@ -93,6 +95,7 @@ export default function CloudActivity({
     changePeriod("day");
     chooseOperation("");
     chooseSource("");
+    pickConnection("");
     find("");
     sortBy("recent");
     filter(false);
@@ -117,12 +120,14 @@ export default function CloudActivity({
   }
   const events = usage?.events ?? [];
 
+  const apps = connectionActivity(events);
   const signals = healthSignals(events, usage?.now ?? 0);
   const matching = events.filter(
     (e) =>
       (!signal || inCondition(e, usage?.now ?? 0, signal)) &&
       (!operation || e.operation === operation) &&
       (!source || (e.editor || e.reviewer ? "team" : e.source) === source) &&
+      (!connection || (e.source === "api" && e.client === connection)) &&
       matchesRequest(e, search),
   );
   const chart = trends(matching, usage?.now ?? 0, period, metric);
@@ -141,6 +146,7 @@ export default function CloudActivity({
     metric !== "requests" ||
     period !== "day" ||
     source ||
+    connection ||
     search ||
     errorsOnly ||
     selected !== undefined ||
@@ -271,12 +277,69 @@ export default function CloudActivity({
                   in the browser editor.
                 </p>
               )}
+              {apps.length > 0 && (
+                <details className="min-w-0 rounded-xl border p-3 text-sm">
+                  <summary className="cursor-pointer font-semibold">
+                    App connections ({apps.length})
+                  </summary>
+                  <p className="my-2 text-xs text-muted-foreground">
+                    All retained requests, including revoked connections. Most
+                    errors first. Choose a connection to reset filters and
+                    inspect its requests. Check Integrations for live limits.
+                  </p>
+                  <div
+                    className="grid max-h-64 gap-2 overflow-y-auto"
+                    aria-label="Connection activity"
+                    role="group"
+                  >
+                    {apps.map((a) => (
+                      <button
+                        type="button"
+                        key={a.id}
+                        aria-pressed={connection === a.id}
+                        className="grid min-w-0 gap-1 rounded-lg border p-2 text-left text-xs hover:bg-muted aria-pressed:border-emerald-600"
+                        onClick={() => {
+                          reset();
+                          chooseSource("api");
+                          pickConnection(a.id);
+                        }}
+                      >
+                        <strong className="break-all">{a.target}</strong>
+                        <code className="break-all">{a.id}</code>
+                        <span>
+                          {a.requests} requests · {a.failed} errors ·{" "}
+                          {a.requests - a.completed} pending · p95{" "}
+                          {a.p95 === null ? "—" : a.p95 + " ms"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {connection && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border p-2 text-xs">
+                  <div className="min-w-0 flex-1 basis-44">
+                    Selected connection{" "}
+                    <code className="block break-all">{connection}</code>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => pickConnection("")}
+                  >
+                    All apps
+                  </Button>
+                </div>
+              )}
               <div className="grid min-w-0 grid-cols-2 items-end gap-2 text-xs sm:grid-cols-[1fr_1fr_1fr_1.4fr]">
                 <label className="grid gap-1">
                   Source
                   <select
                     value={source}
-                    onChange={(e) => chooseSource(e.target.value)}
+                    onChange={(e) => {
+                      chooseSource(e.target.value);
+                      pickConnection("");
+                    }}
                     className="h-8 w-full min-w-0 rounded-lg border px-2"
                   >
                     <option value="">All sources</option>
@@ -411,6 +474,7 @@ export default function CloudActivity({
                   operation,
                   order,
                   source,
+                  connection,
                   search,
                   selected,
                   errorsOnly,

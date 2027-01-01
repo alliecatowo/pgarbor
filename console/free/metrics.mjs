@@ -5,7 +5,7 @@ const empty = (status) => new Response(null, { status });
 export const manageMetrics = (...args) => manageTokens(...args, "metrics");
 
 // All labels and names are fixed. The collector never receives project or user input.
-function render(info, events) {
+function render(info, events, apps) {
   const now = info.now;
   const timings = events
     .filter((e) => e.elapsed !== null)
@@ -73,6 +73,16 @@ function render(info, events) {
     "requests_today",
     "Owner requests charged since midnight UTC across projects.",
     info.used,
+  );
+  gauge(
+    "capped_apps",
+    "Active project and preview connections with individual daily limits.",
+    apps.capped,
+  );
+  gauge(
+    "exhausted_apps",
+    "Active connections at or above their individual daily limit this UTC day.",
+    apps.exhausted,
   );
   gauge("daily_limit", "Daily Cloud SQL request allowance per account.", 120);
   gauge(
@@ -143,7 +153,7 @@ export async function scrape(request, db, attribute) {
   if (!/^Bearer pgam_[a-f0-9]{64}$/.test(bearer)) return empty(401);
   const digest = hash(bearer.slice(7));
   const sql = (text) => db.prepare(text).bind(digest);
-  const [access, project, events] = await db.batch([
+  const [access, project, events, apps] = await db.batch([
     sql(`UPDATE metrics_key SET last_read=unixepoch() WHERE digest=? AND expires>unixepoch() AND owner NOT IN (SELECT owner FROM integration_pause)
          AND (last_read IS NULL OR last_read<=unixepoch()-15) RETURNING id`),
     sql(`SELECT unixepoch() AS now,k.owner,k.expires,(SELECT coalesce(sum(bytes),0) FROM response_meter WHERE owner=k.owner AND day=date('now')) AS response_bytes,i.current_bytes AS bytes,${totalImages} AS retained,i.preview_bytes,i.staged_bytes,
@@ -156,6 +166,18 @@ export async function scrape(request, db, attribute) {
         FROM metrics_key k JOIN workspace w ON w.owner=k.owner JOIN image_usage i ON i.owner=w.owner LEFT JOIN backup_health b ON b.owner=w.owner WHERE k.digest=? AND k.expires>unixepoch() AND k.owner NOT IN (SELECT owner FROM integration_pause)`),
     sql(`SELECT a.started,a.outcome,a.elapsed FROM cloud_activity a JOIN metrics_key k ON k.owner=a.owner
       WHERE k.digest=? AND k.expires>unixepoch() AND k.owner NOT IN (SELECT owner FROM integration_pause) AND a.started>unixepoch()-900 ORDER BY a.id DESC LIMIT 240`),
+    sql(`WITH account AS (
+      SELECT owner FROM metrics_key WHERE digest=? AND expires>unixepoch()
+      AND owner NOT IN (SELECT owner FROM integration_pause)
+    ), grants AS (
+      SELECT daily_limit,usage_day,daily_used FROM sql_key WHERE owner IN account AND expires>unixepoch()
+      UNION ALL
+      SELECT k.daily_limit,k.usage_day,k.daily_used FROM preview_sql_key k
+      JOIN live_preview p ON p.id=k.preview WHERE p.owner IN account AND k.expires>unixepoch()
+    )
+    SELECT count(daily_limit) capped, count(*) FILTER (
+      WHERE usage_day=date('now') AND daily_used>=daily_limit
+    ) exhausted FROM grants`),
   ]);
   const info = project.results[0];
   if (!info) return empty(401);
@@ -165,7 +187,7 @@ export async function scrape(request, db, attribute) {
       headers: { "retry-after": "15" },
     });
   attribute?.(info.owner);
-  return new Response(render(info, events.results), {
+  return new Response(render(info, events.results, apps.results[0]), {
     headers: {
       "content-type": "text/plain; version=0.0.4; charset=utf-8",
       "cache-control": "private, no-store",

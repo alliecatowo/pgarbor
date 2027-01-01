@@ -240,6 +240,36 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   expect((await call(write)).status).toBe(401);
   expect((await inspect(write)).status).toBe(401);
   await page.keyboard.press("Escape");
+  const retained = (
+    await (await api.get("/api/free/activity", { headers })).json()
+  ).events;
+  await click("Activity");
+  const activity = page.getByRole("dialog", { name: "Cloud SQL activity" });
+  await activity.getByText("App connections (2)", { exact: true }).click();
+  const connection = events.find((e) => e.requestId === failureId).client;
+  const groups = activity.getByRole("group", { name: "Connection activity" });
+  await groups.getByRole("button").filter({ hasText: connection }).click();
+  const log = activity.locator('[aria-label="Request list"] code');
+  await expect(log).toHaveCount(
+    retained.filter((e) => e.client === connection).length,
+  );
+  await click("Errors only");
+  await expect(log).toHaveText([failureId]);
+  const [incident] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Download report"),
+  ]);
+  const incidentText = await readFile(await incident.path(), "utf8");
+  expect(incidentText).not.toContain(connection);
+  expect(JSON.parse(incidentText).events.map((e) => e.requestId)).toEqual([
+    failureId,
+  ]);
+  await click("Reset filters");
+  await expect(log).toHaveCount(retained.length);
+  expect(
+    await activity.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await page.keyboard.press("Escape");
   await click("Access review");
   const access = page.getByRole("dialog", { name: "Access review" });
   const entries = access.getByRole("list", { name: "Project access" });

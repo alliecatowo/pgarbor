@@ -61,6 +61,8 @@ for (const [key, value] of Object.entries({
   failed_15m: 0,
   unconfirmed_15m: 1,
   requests_today: 42,
+  capped_apps: 0,
+  exhausted_apps: 0,
   compute_p95_seconds: 1.9,
   file_bytes: 2,
   retained_image_bytes: 2,
@@ -78,6 +80,35 @@ assert.match(full, /pgarbor_cloud_window_full 1\n/);
 assert.match(full, /pgarbor_cloud_failed_15m 240\n/);
 assert.doesNotMatch(full, /compute_p95/);
 assert.doesNotMatch(full, /backup_expiry_seconds|backup_confirmed_seconds/);
+db.exec(`
+ SAVEPOINT app_limits;
+ UPDATE metrics_key SET last_read=NULL;
+ INSERT INTO sql_key(owner,id,writable,digest,branch_name,daily_limit,daily_used,usage_day,expires) VALUES
+ ('alice','hidden-a',0,'a','Private',3,4,date('now'),unixepoch()+600),
+ ('alice','hidden-b',0,'b','Private',5,5,date('now','-1 day'),unixepoch()+600),
+ ('alice','hidden-c',0,'c','Private',NULL,50,date('now'),unixepoch()+600),
+ ('alice','hidden-d',0,'d','Private',1,1,date('now'),unixepoch()),
+ ('bob','hidden-e',0,'e','Other',1,1,date('now'),unixepoch()+600);
+ INSERT INTO cloud_preview(owner,id,name,source_revision,image,expires) VALUES
+ ('alice','test-preview','Private',1,x'01',unixepoch()+600);
+ INSERT INTO preview_sql_key(preview,id,writable,digest,branch_name,daily_limit,daily_used,usage_day,expires) VALUES
+ ('test-preview','hidden-preview',0,'f','Private',1,1,date('now'),unixepoch()+600);
+`);
+const apps = await (await read()).text();
+assert.match(apps, /pgarbor_cloud_capped_apps 3\n/);
+assert.match(apps, /pgarbor_cloud_exhausted_apps 2\n/);
+assert.doesNotMatch(apps, /Private|hidden-|test-preview|alice|bob/);
+assert.match(
+  checkHealth(apps, { alarm: true }),
+  /app reached its daily SQL limit/,
+);
+db.exec(
+  "UPDATE metrics_key SET last_read=NULL; UPDATE cloud_preview SET expires=unixepoch(); UPDATE sql_key SET daily_limit=10 WHERE id='hidden-a'",
+);
+const updated = await (await read()).text();
+assert.match(updated, /pgarbor_cloud_capped_apps 2\n/);
+assert.match(updated, /pgarbor_cloud_exhausted_apps 0\n/);
+db.exec("ROLLBACK TO app_limits; RELEASE app_limits");
 const checkBackup = async (overdue, stalled) => {
   db.exec("UPDATE metrics_key SET last_read=NULL");
   const text = await (await read()).text();

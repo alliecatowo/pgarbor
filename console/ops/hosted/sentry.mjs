@@ -13,6 +13,10 @@ import {
 const rules = new Map([
   ["PGArborScrapeFailed", "Project metrics are unavailable"],
   ["PGArborTokenExpiring", "Rotate the monitoring token"],
+  [
+    "PGArborAppBudget",
+    "An app reached its daily SQL limit. Check Integrations.",
+  ],
   ["PGArborDailyBudget", "Daily SQL allowance reached 90%"],
   [
     "PGArborComputeInterrupted",

@@ -7,6 +7,10 @@ createServer(async (req, res) => {
     req.headers.authorization === "Bearer sample-only"
   ) {
     res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+    if (process.env.ALERT_SCENARIO === "app")
+      return res.end(
+        "pgarbor_cloud_exhausted_apps " + (attempts < 2 ? 1 : 0) + "\n",
+      );
     if (process.env.ALERT_SCENARIO === "slow")
       return res.end(
         "pgarbor_cloud_compute_p95_seconds 2.1\npgarbor_cloud_timed_15m " +

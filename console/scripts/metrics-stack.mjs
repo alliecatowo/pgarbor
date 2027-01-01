@@ -55,7 +55,7 @@ export async function check(token, valid = true) {
       if (i === 49) throw Error("Expected scrape state was not reached");
     }
     const { dashboard } = await grafana("dashboards/uid/pgarbor-cloud");
-    assert.equal(dashboard.panels.length, 15);
+    assert.equal(dashboard.panels.length, 16);
     for (const panel of dashboard.panels)
       for (const target of panel.targets) {
         const { data } = await proxy(
@@ -66,9 +66,9 @@ export async function check(token, valid = true) {
         else if (valid && !target.expr.includes("compute_p95"))
           assert.equal(data.result.length, 1, panel.title);
       }
-    assert.equal((await proxy("rules")).data.groups[0].rules.length, 10);
+    assert.equal((await proxy("rules")).data.groups[0].rules.length, 11);
     console.log(
-      "Grafana loaded all fifteen panels and ten rules. Scrape up =",
+      "Grafana loaded all sixteen panels and eleven rules. Scrape up =",
       Number(valid),
     );
   } finally {

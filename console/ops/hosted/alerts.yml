@@ -14,6 +14,10 @@ groups:
         expr: pgarbor_cloud_requests_today{job="pgarbor-cloud"} / pgarbor_cloud_daily_limit >= 0.9
         annotations:
           summary: Owner has used at least 90% of today's SQL allowance
+      - alert: PGArborAppBudget
+        expr: pgarbor_cloud_exhausted_apps{job="pgarbor-cloud"} > 0
+        annotations:
+          summary: An app reached its daily SQL limit. Check Integrations and inspect App connections in Activity.
       - alert: PGArborComputeInterrupted
         expr: pgarbor_cloud_unavailable_15m{job="pgarbor-cloud"} + pgarbor_cloud_unconfirmed_15m > 0
         for: 1m
