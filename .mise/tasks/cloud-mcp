@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Install the locked Cloud MCP server and check its stdio tools without a live grant"
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)/cloud/mcp"
+unset PGARBOR_SQL_TOKEN PGARBOR_MCP_TOKEN
+if (($#)); then
+  exec node config.mjs "$@"
+fi
+npm ci --ignore-scripts --no-audit --no-fund
+node test.mjs

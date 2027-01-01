@@ -104,6 +104,19 @@ Stop if a tool fails. Do not use the shell.`}
             </Link>
           </div>
         </section>
+        <section className="chapter-copy">
+          <h2>Review a Cloud branch</h2>
+          <div>
+            <p>
+              Give an assistant a short-lived connection to a single project or
+              preview branch. It can check the target and query a disposable
+              copy. If a teammate saves a new revision first, the check stops.
+            </p>
+            <Link href="/docs/agents/#inspect-a-cloud-branch">
+              Set up Cloud MCP →
+            </Link>
+          </div>
+        </section>
       </div>
     </Frame>
   );
