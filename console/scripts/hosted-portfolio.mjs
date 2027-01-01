@@ -23,12 +23,7 @@ const label = (value) =>
   typeof value === "string" && /^[A-Za-z0-9._-]{1,100}$/.test(value);
 class Incomplete extends Error {}
 
-export async function hostedPortfolio(
-  path,
-  mode = "report",
-  baseline,
-  now = Date.now(),
-) {
+async function reconcile(path, mode = "report", baseline, now = Date.now()) {
   if (
     !path ||
     !(
@@ -173,7 +168,18 @@ export async function hostedPortfolio(
       "Baseline differs from current usage, allocations, pricing or statement",
     );
   }
+  return { summary, inputs };
+}
+
+// Reuse the exact in-memory allocations compared against the closed baseline.
+// The public report must never include the private account evidence.
+export async function hostedPortfolio(path, mode = "report", baseline, now) {
+  const { summary } = await reconcile(path, mode, baseline, now);
   return { operation: mode, ...summary };
+}
+
+export async function verifiedPortfolio(path, baseline, now) {
+  return reconcile(path, "verify", baseline, now);
 }
 if (
   process.argv[1] &&

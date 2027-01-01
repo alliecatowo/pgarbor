@@ -91,10 +91,25 @@ Run [usage-based allocation](../console/free/README.md#allocate-a-settled-statem
 
 For an initial comparison, take three free accounts costing $2.12 each per month, with no other subscribers. At a fixed $6.36 monthly cost the two margin tests require three Builder upgrades on either term, one monthly Team upgrade or two annual Team upgrades. Each option is a separate scenario. The difference comes from the annual discount and payment frequency. The [operator test](../console/scripts/hosted-portfolio-check.mjs) checks these counts against the catalog. Replace the example with a closed study before deciding whether to widen enrollment.
 
+### Can the pilot cover overhead after replacing lost accounts?
+
+Run the [verified acquisition and break-even check](../console/free/README.md#check-acquisition-costs-and-break-even-scale) before widening enrollment. The [regression fixture](../console/scripts/hosted-portfolio-check.mjs) uses one monthly Builder, one annual Team and one free account, each with $2.12 of direct costs. Test 200 copies with $5,000 monthly overhead, $30 acquisition cost, 3% monthly churn and 24% annual nonrenewal. This models 400 paying accounts, 200 free accounts and ten replacements each month.
+
+| Projected monthly result | Base | Double allocated costs |
+|---|---:|---:|
+| Recognized revenue | $7,233.33 | $7,233.33 |
+| Contribution after fees and direct costs | $5,635.93 | $4,363.93 |
+| Replacement spending | $300 | $300 |
+| Surplus after overhead and replacements | $335.93 | −$936.07 |
+| Break-even paid accounts at this exact mix | 376 | 494 |
+| Free accounts at that scale | 188 | 247 |
+
+Both direct margin targets pass in this example. The stress case still fails to fund overhead. At 400 paid accounts it falls short even with zero acquisition spend. Before expanding, measure whether support and idle capacity can come down. Model the next capacity step separately before treating 494 paid accounts as attainable. The base case allows $42.26 for simple three-month payback and $63.59 per replacement for cost coverage. Use the tighter budget and test again with actual renewals. These are synthetic sensitivity checks.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.
-2. **Private network pilot.** Resolve [TLS #235](https://github.com/alliecatowo/pgarbor/issues/235), isolated worker placement, fenced ownership, identity, SQL roles, per-branch revocation, audit redaction and independent review before accepting remote users. Enforce resource ceilings. Track [memory #238](https://github.com/alliecatowo/pgarbor/issues/238) and [space reclamation #234](https://github.com/alliecatowo/pgarbor/issues/234).
+2. **Private network pilot.** Retest [TLS #235](https://github.com/alliecatowo/pgarbor/issues/235) on the deployed endpoint. Verify isolated worker placement, fenced ownership, identity, SQL roles, per-branch revocation, audit redaction and independent review before accepting remote users. Enforce resource ceilings. Track [memory #238](https://github.com/alliecatowo/pgarbor/issues/238). Repeat [space reclamation #234](https://github.com/alliecatowo/pgarbor/issues/234) under the proposed retention schedule. The TLS and reclamation issues are closed. Their deployment checks remain separate.
 3. **Recovery and correctness.** Restore an encrypted, off-worker backup onto a fresh volume. Measure loss and recovery time, stop stale writers, test billing-system failure and demonstrate export under suspension. Track [recovery #190](https://github.com/alliecatowo/pgarbor/issues/190), [upstream tests #188](https://github.com/alliecatowo/pgarbor/issues/188) and [client checks #189](https://github.com/alliecatowo/pgarbor/issues/189). Limit support to demonstrated development workflows.
 4. **Demand and economics.** Five design partners, three repeat reviews within a week, two willing to pay, one full shadow invoice cycle, realized direct margin at least 70% across a realistic mix and at least 50% under double cost. If demand fails, interview dropouts. If margin fails, reduce idle compute and tighten allowances before changing price.
 5. **Paid preview.** Require approved terms, privacy and retention policy, abuse response, tax treatment, cancellation and deletion flows, on-call ownership and reconciliation of payment retries, signed event delivery and reversals. Keep live Stripe disabled until separate authorization. Review churn, support time, conversion, gross margin and contribution every month.
