@@ -261,6 +261,12 @@ try {
     await expect(page.getByText("No backup sent yet.")).toBeVisible();
     const status = async () =>
       (await (await api.get("/api/free/backups", { headers })).json()).backup;
+    await click("Check backups on your machine");
+    await expect(page.getByText(/mise run verify-github-backup --/)).toHaveText(
+      "mise run verify-github-backup -- alliecatowo/pgarbor " +
+        (await status()).id +
+        " KEY_FILE",
+    );
     const { checkPatch } = await import("./repository-setup-check.mjs");
     await click("Install workflows");
     await checkPatch(page, page, ["backup"]);
@@ -327,6 +333,16 @@ try {
       await expect(page.getByText(/Upload confirmed/)).toBeVisible({
         timeout: 15000,
       });
+      await expect(
+        page.getByText(/mise run verify-github-backup .* --run/),
+      ).toContainText(
+        "--run " +
+          latest.confirmed_run +
+          " --revision " +
+          latest.confirmed_revision +
+          " --sha256 " +
+          latest.confirmed_digest,
+      );
       await click("Verify this download offline");
       await expect(page.getByText(/mise run verify-backup --/)).toContainText(
         "--revision " +

@@ -49,7 +49,7 @@ jobs:
           const file = "project.pga.age";
           writeFileSync(file, bytes, {flag:"wx"});
           writeFileSync("manifest.json", JSON.stringify({
-            version: 1, file, revision, received: new Date().toISOString(),
+            version: 1, file, connection, revision, received: new Date().toISOString(),
             sha256: createHash("sha256").update(bytes).digest("hex")
           })+"\n", {flag:"wx"});
           JS

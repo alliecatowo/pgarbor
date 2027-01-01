@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Fetch the latest scheduled GitHub backup and verify it on this machine"
+set -euo pipefail
+exec python3 -I console/scripts/github_backup.py "$@"

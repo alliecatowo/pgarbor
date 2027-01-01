@@ -64,6 +64,19 @@ export async function verifyBackupCheck(encrypted, key) {
     ];
     const tests = ["--checks", path("trusted.json")];
     save("trusted.json", JSON.stringify(good));
+    const remote = spawnSync(
+      "python3",
+      [
+        "-I",
+        fileURLToPath(new URL("./github_backup_test.py", import.meta.url)),
+        dir,
+      ],
+      { encoding: "utf8", timeout: 100000 },
+    );
+    assert.equal(remote.status, 0, remote.stderr);
+    console.log(
+      "Scheduled backup selection, artifact identity, ZIP validation and offline handoff passed",
+    );
     const result = cli(true, ...tests, "--sha256", digest, "--revision", "52");
     assert.equal(result.branches, 2);
     assert.equal(result.checks, 2);

@@ -108,6 +108,31 @@ export async function checkArchive(id, key, data, status) {
     console.log(
       "Offline branch checks passed against the confirmed GitHub download",
     );
+    assert.equal(manifest.connection, id);
+    const fetched = spawnSync(
+      "python3",
+      [
+        "-I",
+        fileURLToPath(new URL("./github_backup.py", import.meta.url)),
+        repo,
+        id,
+        key,
+        "--run",
+        run,
+        "--revision",
+        String(delivery.confirmed_revision),
+        "--sha256",
+        delivery.confirmed_digest,
+        "--checks",
+        checks,
+      ],
+      { encoding: "utf8", timeout: 170000 },
+    );
+    assert.equal(fetched.status, 0, fetched.stdout);
+    assert.equal(JSON.parse(fetched.stdout).checks, 2);
+    console.log(
+      "Pinned GitHub run download and automated branch checks passed",
+    );
     return { bytes, manifest };
   } finally {
     rmSync(dir, { recursive: true, force: true });
