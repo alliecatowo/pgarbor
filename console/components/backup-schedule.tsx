@@ -184,6 +184,33 @@ export function BackupSchedule({
                     {schedule.confirmed_digest}
                   </code>
                 </details>
+                {schedule.confirmed_digest &&
+                  /^[a-f0-9]{64}$/.test(schedule.confirmed_digest) &&
+                  Number.isSafeInteger(schedule.confirmed_revision) && (
+                    <details className="min-w-0">
+                      <summary className="cursor-pointer">
+                        Verify this download offline
+                      </summary>
+                      <p className="my-2">
+                        Extract the artifact. In a prepared PGArbor checkout,
+                        replace DIRECTORY and KEY_FILE with your local paths.
+                        Keep the private key outside GitHub.
+                      </p>
+                      <code className="block select-all break-all rounded-md bg-muted p-2 text-xs">
+                        mise run verify-backup -- DIRECTORY KEY_FILE --revision{" "}
+                        {schedule.confirmed_revision} --sha256{" "}
+                        {schedule.confirmed_digest}
+                      </code>
+                      <a
+                        className="underline"
+                        href="/docs/platform/#automate-an-offline-backup-check"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Setup and SQL checks ↗
+                      </a>
+                    </details>
+                  )}
                 <small>
                   Reported by the workflow. Check retention in GitHub and test a
                   restore.

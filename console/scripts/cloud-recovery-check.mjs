@@ -327,6 +327,13 @@ try {
       await expect(page.getByText(/Upload confirmed/)).toBeVisible({
         timeout: 15000,
       });
+      await click("Verify this download offline");
+      await expect(page.getByText(/mise run verify-backup --/)).toContainText(
+        "--revision " +
+          latest.confirmed_revision +
+          " --sha256 " +
+          latest.confirmed_digest,
+      );
       const pair = (revision) =>
         input.setInputFiles([
           {

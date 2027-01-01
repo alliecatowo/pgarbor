@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { verifyBackupCheck } from "./verify-backup-check.mjs";
 import { checkOffline, checkLibrary } from "./recovery-library-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { createHash } from "node:crypto";
@@ -36,6 +37,7 @@ const key = await generateIdentity();
 const writer = new Encrypter();
 writer.addRecipient(await identityToRecipient(key));
 const encrypted = Buffer.from(await writer.encrypt(image));
+await verifyBackupCheck(encrypted, key);
 const url = new URL(
   "/console/recovery",
   process.argv[2] || "http://127.0.0.1:8149",
