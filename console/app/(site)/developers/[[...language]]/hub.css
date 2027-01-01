@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 */
+.dev-hub section {
+  scroll-margin-top: 100px;
+}
+.dev-hub #tools {
+  margin-top: 84px;
+}
+.dev-hub .chapter-copy > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dev-hub nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 24px 0;
+}
+.dev-hub nav a {
+  border: 1px solid #d3e4da;
+  padding: 7px 14px;
+  border-radius: 24px;
+  font-size: 14px;
+}
+.dev-hub nav a[aria-current],
+.dev-hub nav a:hover {
+  background: #123e2c;
+  color: white;
+}
+.dev-hub h3 {
+  font-size: 21px;
+  font-weight: 600;
+  margin-bottom: 14px;
+}
+.dev-hub h3:not(:first-child) {
+  margin-top: 38px;
+}
+.dev-hub .hljs-keyword,
+.dev-hub .hljs-built_in {
+  color: #ffd397;
+}
+.dev-hub .hljs-title,
+.dev-hub .hljs-number {
+  color: #99ddff;
+}
+@media (min-width: 1000px) {
+  .dev-hub .chapter-copy > div:first-child {
+    align-self: start;
+    position: sticky;
+    top: 110px;
+  }
+}

@@ -44,6 +44,7 @@ export function ProductMenu() {
             [Database, "Starter databases", "templates"],
             [Workflow, "Use cases", "use-cases"],
             [Cable, "Integrations", "integrations"],
+            [CodeXml, "Developer hub", "developers"],
             [CodeXml, "API reference", "reference"],
             [ShieldCheck, "Trust center", "trust"],
             [History, "Changelog", "changelog"],
