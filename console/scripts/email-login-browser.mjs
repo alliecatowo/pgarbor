@@ -109,6 +109,7 @@ try {
   );
   // Exercise real Next routing and gateway isolation in the CI browser.
   for (const [script, ...args] of [
+    ["project-import-check.mjs"],
     ["cloud-sql-check.mjs"],
     ["free-check.mjs"],
     ["account-recovery-browser.mjs"],

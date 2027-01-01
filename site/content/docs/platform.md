@@ -19,6 +19,17 @@ weight = 18
 - **Interrupted signup.** Select **Check my session** to look for an active session without resubmitting the form. If the account was created but the session is missing, enable cookies and sign in with the same username. Check [service status](/status/) if the console remains unavailable.
 - **Free preview full.** Existing accounts can still sign in. Choose the playground link to try your selected starter in the browser. Download your work before closing the tab.
 
+### Import a local database
+
+Start from a trusted PGArbor file, including one created with the [PostgreSQL importer](/docs/postgres/) or [SQLite importer](/docs/sqlite/). Convert those source databases on your machine first. Use a personal account and disposable data. Keep the original file.
+
+1. In [Projects](/console), expand **Import a database** and choose a nonempty `.pga` file up to 1 MiB. For an encrypted backup, use [backup recovery](#restore-from-a-downloaded-backup).
+2. Review the branches, snapshot counts and public table names. **Test SQL locally** opens a fresh browser copy for each run. Check an application query or compare a row count with your source. Local changes are discarded, so deleting sensitive rows here will **not** remove them from the upload.
+3. Check your username and destination. The upload includes every branch, snapshot and historical page. With an empty account, name the project and choose **Upload new project**. If a project exists, choose **Upload to preview** for a separate private copy that expires after 24 hours. It uses one of two preview slots and leaves the project unchanged.
+4. Wait for verification. PGArbor downloads the saved copy and compares its SHA-256 digest with the selected file. Choose **Cloud SQL** for the new project or **Open imported preview** for the temporary copy. Run your check again there.
+
+If verification fails, refresh Projects and check Database previews before retrying. For a larger file, use the [local dashboard](/docs/dashboard/). Imports capture a single point in time. Later source changes stay local.
+
 ### Try a starter in Cloud SQL
 
 Pick [Subscriptions, Deployments or Fulfillment](/templates/) and choose **Create free cloud project**. Confirm the name, starter and editor, then choose **Create project**. An existing personal project stays in place. You can always open a separate playground instead.

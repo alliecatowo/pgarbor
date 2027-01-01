@@ -53,6 +53,8 @@ mise exec -- target/debug/pgarbor exec target/shop.pga -c \
 
 Expect **Ari** with 2 units and **June** with 9. If the destination exists, select a fresh filename. If verification fails, check column types and try one table at a time. [Branch the file](/docs/branching/) before changing the schema. Test application queries against the copy before relying on it.
 
+For a disposable file up to 1 MiB, [test SQL locally and import into Cloud](/docs/platform/#import-a-local-database). Choose a new project or a private preview of your own data.
+
 ## Snapshot limits
 
 Select 1–8 ordinary tables with up to 32 columns and 1,000 rows each. Use names of up to 63 ASCII letters, digits and underscores starting with a letter or underscore. SQLite records are limited to 1 MiB and the combined encoded SQL values to 4 MiB. Each CLI call has a 60-second timeout. PGArbor can reject additional schemas or values. A successful comparison covers the captured rows only. It does not establish equivalent behavior for future writes.
