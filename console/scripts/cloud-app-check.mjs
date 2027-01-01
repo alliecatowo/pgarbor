@@ -76,7 +76,6 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await expect(
     page.getByText("0 / 20 requests today", { exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("Escape");
   await click("Integrations");
   await page.getByText("Change daily limit", { exact: true }).click();
   await page.getByLabel("Daily SQL requests", { exact: true }).fill("17");
@@ -84,7 +83,6 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await click("Save daily limit");
   await expect(page.getByText("Daily limit 17", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
-  await click("Connect an app");
   await expect(
     page.getByText("0 / 17 requests today", { exact: true }),
   ).toBeVisible();

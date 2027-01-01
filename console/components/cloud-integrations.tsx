@@ -175,6 +175,7 @@ export function CloudIntegrations({
     path: string;
     method: "POST" | "DELETE";
     data: object;
+    appGrant?: boolean;
   }) {
     lock(true);
     fail("");
@@ -195,6 +196,8 @@ export function CloudIntegrations({
                 ? "Check your password."
                 : "Access changed. Refresh Projects and review the current grants.",
           );
+        if (change.appGrant)
+          window.dispatchEvent(new Event("pgarbor:sql-grants-changed"));
       }
       const result = await fetch(url, { headers, cache: "no-store" });
       if (!result.ok) throw Error("Refresh Projects and sign in again.");
@@ -405,6 +408,7 @@ export function CloudIntegrations({
                             )
                               void sync({
                                 method: "DELETE",
+                                appGrant: !!app,
                                 path,
                                 data: { id: g.id },
                               });
@@ -435,6 +439,7 @@ export function CloudIntegrations({
                           onSave={(password, limit) =>
                             void sync({
                               path: "integrations",
+                              appGrant: true,
                               method: "POST",
                               data: {
                                 action: "limit",
