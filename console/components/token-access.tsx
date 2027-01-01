@@ -2,7 +2,7 @@
 "use client";
 import { connectionCheck } from "@/lib/connection-check";
 import { startWorker } from "@/lib/browser-engine";
-import { useState } from "react";
+import { useState, useEffect, useEffectEvent } from "react";
 import Link from "next/link";
 import { KeyRound, Radio, Copy, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
@@ -56,6 +56,17 @@ export default function TokenAccess({
   const [error, fail] = useState("");
   const [busy, lock] = useState(false);
   const [copied, mark] = useState(false);
+  // Integrations can change the grant while this inline panel stays open.
+  // Fetch authorized data again without discarding a just-issued credential.
+  const refreshGrants = useEffectEvent(() => {
+    if (open && app && !disabled) void sync();
+  });
+  useEffect(() => {
+    const refresh = () => refreshGrants();
+    window.addEventListener("pgarbor:sql-grants-changed", refresh);
+    return () =>
+      window.removeEventListener("pgarbor:sql-grants-changed", refresh);
+  }, []);
   async function loadBranches() {
     if (busy) return;
     lock(true);
@@ -323,7 +334,7 @@ export default function TokenAccess({
                     <small>
                       {k.writable ? "Can save changes" : "Discard changes"}
                     </small>
-                    {k.daily_limit != null && (
+                    {k.daily_limit != null && k.used_today != null && (
                       <div className="grid gap-1 text-xs">
                         <strong>
                           {k.used_today} / {k.daily_limit} requests today
@@ -331,10 +342,10 @@ export default function TokenAccess({
                         <progress
                           aria-label="Connection requests today"
                           max={k.daily_limit}
-                          value={k.used_today}
+                          value={Math.min(k.used_today, k.daily_limit)}
                           className="h-1.5 w-full accent-emerald-700"
                         />
-                        {k.used_today === k.daily_limit && (
+                        {k.used_today >= k.daily_limit && (
                           <span>Limit reached · Resets at midnight UTC</span>
                         )}
                       </div>
