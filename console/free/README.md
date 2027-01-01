@@ -10,7 +10,9 @@ Deploy the Worker before publishing the console. Timed download and editor grant
 
 ## Connection limits
 
-Apply D1 migrations through 0040 before deploying the Worker, then publish the console. Migration 0040 records changes to SQL request limits in security history. The legacy authorization view excludes capped connections so a Worker rollback denies those requests. Restore the metering Worker to resume them. Existing connections continue to share account limits. Owners can adjust single-branch limits in Integrations without replacing the credential.
+Apply D1 migrations through 0041 before deploying the Worker, then publish the console. Keep 0041 in place on rollback. The SQL views hide paused connections from older readers. Restore the current Worker before resuming connections so requests admitted before a pause cannot commit after a quick resume.
+
+Migration 0040 records changes to SQL request limits in security history. The legacy authorization view excludes capped connections so a Worker rollback denies those requests. Restore the metering Worker to resume them. Existing connections continue to share account limits. Owners can adjust single-branch limits in Integrations without replacing the credential.
 
 ## GitHub run history
 

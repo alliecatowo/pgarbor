@@ -13,14 +13,14 @@ export async function manageTokens(request, env, owner, auth, kind) {
   const sql = (text, ...args) => env.DB.prepare(text).bind(...args);
   const list = scoped
     ? sql(
-        `SELECT k.id,k.expires,k.last_read,k.writable,k.vercel,k.branch_name,k.daily_limit,
+        `SELECT k.id,k.expires,k.last_read,k.writable,k.vercel,k.branch_name,k.paused_at,k.daily_limit,
         CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END AS used_today FROM preview_sql_key k
     JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.preview=? AND k.expires>unixepoch() ORDER BY k.expires,k.id`,
         owner,
         preview,
       )
     : sql(
-        `SELECT id,expires,last_read${app ? ",writable,vercel,branch_name,daily_limit,CASE WHEN usage_day=date('now') THEN daily_used ELSE 0 END AS used_today" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
+        `SELECT id,expires,last_read${app ? ",writable,vercel,branch_name,paused_at,daily_limit,CASE WHEN usage_day=date('now') THEN daily_used ELSE 0 END AS used_today" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
         owner,
       );
   const present = (rows) =>
@@ -228,7 +228,7 @@ function credentials(request, env, method) {
 
 async function resolveGrant(env, { token, digest }) {
   const key = await env.DB.prepare(
-    `SELECT id,owner,writable,revision,preview,vercel,branch_name FROM metered_sql_key WHERE digest=?`,
+    `SELECT id,owner,writable,revision,preview,vercel,branch_name,access_version FROM metered_sql_key WHERE digest=?`,
   )
     .bind(digest)
     .first();
@@ -250,9 +250,9 @@ export async function appConnection(request, env) {
   const grant = await env.DB.prepare(
     `SELECT a.revision, k.expires FROM metered_sql_key a
     JOIN ${key.preview ? "preview_sql_key" : "sql_key"} k ON k.id=a.id AND k.digest=a.digest
-    WHERE a.digest=? AND a.id=?`,
+    WHERE a.digest=? AND a.id=? AND a.access_version=?`,
   )
-    .bind(auth.digest, key.id)
+    .bind(auth.digest, key.id, key.access_version)
     .first();
   if (!grant) return empty(401);
   return Response.json(
@@ -302,9 +302,9 @@ export async function appQuery(request, env, query, attribute) {
   if (input.revision !== undefined && input.revision !== key.revision)
     return empty(409);
   const used = await env.DB.prepare(
-    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch() AND EXISTS(SELECT 1 FROM metered_sql_key WHERE digest=?)`,
+    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch() AND EXISTS(SELECT 1 FROM metered_sql_key WHERE digest=? AND access_version=?)`,
   )
-    .bind(key.id, digest)
+    .bind(key.id, digest, key.access_version)
     .run();
   if (!used.meta.changes) return empty(401);
   attribute?.(key.owner);
@@ -318,7 +318,7 @@ export async function appQuery(request, env, query, attribute) {
       branch,
       save: input.save ?? false,
     },
-    { client: key.id },
+    { client: key.id, accessVersion: key.access_version },
     undefined,
     key.preview,
   );

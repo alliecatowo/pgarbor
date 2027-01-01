@@ -170,10 +170,10 @@ export async function scrape(request, db, attribute) {
       SELECT owner FROM metrics_key WHERE digest=? AND expires>unixepoch()
       AND owner NOT IN (SELECT owner FROM integration_pause)
     ), grants AS (
-      SELECT daily_limit,usage_day,daily_used FROM sql_key WHERE owner IN account AND expires>unixepoch()
+      SELECT daily_limit,usage_day,daily_used FROM sql_key WHERE owner IN account AND paused_at IS NULL AND expires>unixepoch()
       UNION ALL
       SELECT k.daily_limit,k.usage_day,k.daily_used FROM preview_sql_key k
-      JOIN live_preview p ON p.id=k.preview WHERE p.owner IN account AND k.expires>unixepoch()
+      JOIN live_preview p ON p.id=k.preview WHERE p.owner IN account AND k.paused_at IS NULL AND k.expires>unixepoch()
     )
     SELECT count(daily_limit) capped, count(*) FILTER (
       WHERE usage_day=date('now') AND daily_used>=daily_limit

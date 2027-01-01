@@ -10,6 +10,7 @@ import { WorkflowSetup } from "./repository-setup";
 import { Input } from "./ui/input";
 
 type Key = {
+  paused_at?: number | null;
   daily_limit?: number | null;
   used_today?: number;
   writable?: number;
@@ -218,7 +219,8 @@ export default function TokenAccess({
       </div>
       {preview && count > 0 && (
         <small className="block mt-1 text-muted-foreground">
-          {count} active app {count === 1 ? "connection" : "connections"}
+          {count} {keys?.some((k) => k.paused_at) ? "configured" : "active"} app{" "}
+          {count === 1 ? "connection" : "connections"}
         </small>
       )}
       {open && (
@@ -334,6 +336,11 @@ export default function TokenAccess({
                     <small>
                       {k.writable ? "Can save changes" : "Discard changes"}
                     </small>
+                    {k.paused_at && (
+                      <strong className="text-amber-800 dark:text-amber-300">
+                        Paused · Resume in Integrations
+                      </strong>
+                    )}
                     {k.daily_limit != null && k.used_today != null && (
                       <div className="grid gap-1 text-xs">
                         <strong>
