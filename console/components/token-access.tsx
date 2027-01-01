@@ -10,6 +10,8 @@ import { WorkflowSetup } from "./repository-setup";
 import { Input } from "./ui/input";
 
 type Key = {
+  daily_limit?: number | null;
+  used_today?: number;
   writable?: number;
   branch_name?: string | null;
   vercel?: {
@@ -321,6 +323,22 @@ export default function TokenAccess({
                     <small>
                       {k.writable ? "Can save changes" : "Discard changes"}
                     </small>
+                    {k.daily_limit != null && (
+                      <div className="grid gap-1 text-xs">
+                        <strong>
+                          {k.used_today} / {k.daily_limit} requests today
+                        </strong>
+                        <progress
+                          aria-label="Connection requests today"
+                          max={k.daily_limit}
+                          value={k.used_today}
+                          className="h-1.5 w-full accent-emerald-700"
+                        />
+                        {k.used_today === k.daily_limit && (
+                          <span>Limit reached · Resets at midnight UTC</span>
+                        )}
+                      </div>
+                    )}
                   </>
                 )}
                 {k.vercel && (
@@ -529,6 +547,11 @@ export default function TokenAccess({
                 const branch = form.get("branch");
                 if (app && (!branch || typeof branch !== "string")) return;
                 const writable = form.has("save");
+                const cap = form.get("daily_limit");
+                if (cap && branch === "*") {
+                  fail("Choose a single branch to set a daily request limit.");
+                  return;
+                }
                 const vercel = federated
                   ? {
                       team: form.get("team"),
@@ -549,7 +572,13 @@ export default function TokenAccess({
                         vercel,
                         ...(branch === "*"
                           ? { writable }
-                          : { access: { branch, writable } }),
+                          : {
+                              access: {
+                                branch,
+                                writable,
+                                daily_limit: cap ? Number(cap) : undefined,
+                              },
+                            }),
                         reservation:
                           preview && vercel ? reservation : undefined,
                       }
@@ -679,6 +708,22 @@ export default function TokenAccess({
                       </option>
                     </select>
                   </label>
+                  <label className="grid gap-1">
+                    Daily SQL request limit
+                    <Input
+                      name="daily_limit"
+                      type="number"
+                      min={1}
+                      max={120}
+                      step={1}
+                      placeholder="Optional · 1 to 120"
+                    />
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    For one branch only. Leave blank to share the full account
+                    allowance. Each admitted batch counts, including failures.
+                    Resets at midnight UTC.
+                  </p>
                   <Button
                     type="button"
                     size="sm"

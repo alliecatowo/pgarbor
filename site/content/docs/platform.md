@@ -421,6 +421,16 @@ For a grant limited to `review`, include `"branch": "review"` on every request. 
 
 Access follows the branch name across saves, restores and replacements. A branch recreated with the same name is accessible until the grant expires or you revoke it. Use a separate sanitized database for unrelated customers. Review existing grants under **Connect an app** or **Integrations**. Older grants retain access to every branch. To narrow one, issue a replacement, test it in your backend and revoke the original.
 
+#### Set a daily connection limit
+
+Give a CI job 20 requests a day so a retry loop can spend at most 20 of your account’s 120 requests. Other connections can use any remaining requests. The limit reserves no capacity.
+
+1. Open **Connect an app** or **Connect preview app**, select one branch and enter a whole number from 1 to 120 in **Daily SQL request limit**. Leave it empty to share the full allowance. All-branch connections require an empty field.
+2. Create the token or authorize Vercel. Every caller using that connection shares the counter, including Cloud MCP. Use separate connections for independent limits.
+3. Use **Refresh tokens** to check the count. To change a limit, replace the connection and revoke the old one.
+
+Each batch admitted for execution counts once, even on SQL errors or discarded changes. Inspecting a connection and requests rejected before execution cost nothing. At the limit, SQL returns HTTP 429 until midnight UTC. The response’s `remaining` tracks the account, so a connection can run out while the account still has requests left.
+
 ### Connect Vercel without a stored token
 
 [Use a Cloud SQL SDK](/docs/cloud-sdks/#vercel-identity) or follow the HTTP example below. A Vercel Function can query PGArbor using a [Vercel-issued identity](https://vercel.com/docs/oidc/reference) scoped to one connection. Enable OIDC in the Vercel project and install `@vercel/oidc` 6.0.8 or later in your server app. Keep the exchanged JWT private. The same short-lived token can serve multiple requests until expiry.

@@ -212,7 +212,7 @@
               }
             }
           },
-          "429": { "description": "Rate or daily limit reached" },
+          "429": { "description": "Request rate, daily connection limit or daily account limit reached" },
           "5XX": {
             "headers": {
               "X-PGArbor-Request-ID": {

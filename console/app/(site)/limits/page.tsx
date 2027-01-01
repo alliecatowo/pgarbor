@@ -98,9 +98,16 @@ export default function Limits() {
             <p>
               <strong>429 · Too many requests.</strong> Check Usage first. If
               the daily allowance is gone, switch to the browser editor until
-              midnight UTC. With requests left, slow down and back off. The
-              gateway also limits bursts to 90 requests per minute per IP, with
-              tighter limits on actions such as creating previews.
+              midnight UTC. If requests remain, check the{" "}
+              <Link
+                className="underline"
+                href="/docs/platform/#set-a-daily-connection-limit"
+              >
+                daily limit for this connection
+              </Link>{" "}
+              before retrying more slowly. The gateway also limits bursts to 90
+              requests per minute per IP, with tighter limits on actions such as
+              creating previews.
             </p>
             <p>
               <strong>409 · Revision changed.</strong> Refresh the project and

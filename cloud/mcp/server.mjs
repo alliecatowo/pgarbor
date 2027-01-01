@@ -56,7 +56,9 @@ function failure(error) {
     if (error.status === 409) return fail(stale);
     if ([401, 403].includes(error.status)) return fail(denied);
     if (error.status === 429)
-      return fail("Rate or daily limit reached. Check Projects → Usage.");
+      return fail(
+        "Rate or daily limit reached. Check the connection limit and Projects → Usage.",
+      );
     if ([400, 413, 422].includes(error.status))
       return fail(
         "Check SQL, parameters and result size. Use a smaller projection and LIMIT.",
