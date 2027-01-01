@@ -38,6 +38,42 @@ export function summarize(items: Measurement[]) {
     cpu: cpu.length ? cpu.reduce((a, b) => a + b, 0) : null,
   };
 }
+// A short display prefix is not unique. Keep the full grant ID for selection
+// and group historical events even after their credential has been revoked.
+export function connectionActivity(
+  events: (Measurement & {
+    source: string;
+    client?: string;
+    preview?: string;
+    repository?: string;
+  })[],
+) {
+  const groups = new Map<string, { target: string; items: Measurement[] }>();
+  for (const event of events) {
+    if (event.source !== "api" || !event.client) continue;
+    const group = groups.get(event.client) ?? {
+      target: event.preview
+        ? ["Preview", event.repository, event.preview]
+            .filter(Boolean)
+            .join(" · ")
+        : "Project",
+      items: [] as Measurement[],
+    };
+    group.items.push(event);
+    groups.set(event.client, group);
+  }
+  return Array.from(groups, ([id, { target, items }]) => ({
+    id,
+    target,
+    ...summarize(items),
+  })).sort(
+    (a, b) =>
+      b.failed - a.failed ||
+      b.requests - a.requests ||
+      a.id.localeCompare(b.id),
+  );
+}
+
 export function trends(
   events: Measurement[],
   now: number,

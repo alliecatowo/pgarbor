@@ -113,10 +113,10 @@ try {
     await delay(1000);
     const logs = compose("logs", "--no-log-prefix", "--no-color", "fixture");
     if (logs.includes("failed")) throw Error(logs);
-    if (logs.includes("retry verified 25")) {
+    if (logs.includes("retry verified 27")) {
       assert.doesNotMatch(compose("logs", "datadog"), /pgam_|bbbbbbbbbbbbbbbb/);
       console.log(
-        "Hosted Datadog relay passed 25 real gateway gauges, scoped headers, redaction, 503 retry and secret checks",
+        "Hosted Datadog relay passed 27 real gateway gauges, scoped headers, redaction, 503 retry and secret checks",
       );
       break;
     }

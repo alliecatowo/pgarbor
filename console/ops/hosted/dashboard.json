@@ -1015,6 +1015,73 @@
           ]
         }
       }
+    },
+    {
+      "id": 16,
+      "title": "App connections · daily SQL limits",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Capped",
+          "expr": "pgarbor_cloud_capped_apps{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Limit reached",
+          "expr": "pgarbor_cloud_exhausted_apps{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ]
 }

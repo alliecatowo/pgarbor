@@ -83,6 +83,8 @@ jobs:
               "Backup upload unconfirmed. Check the archive run and verify the artifact.");
             check(backup && read("backup_expiry_seconds") < soon, "Reconnect daily backups within three days.");
             check(read("token_expiry_seconds") < soon, "Rotate the monitoring token within three days.");
+            check(read("exhausted_apps",read("capped_apps")) > 0,
+              "An app reached its daily SQL limit. Check Integrations and Activity.");
             check(read("requests_today") >= limit * 0.9, "At least 90% of the daily SQL allowance is used.");
             check(read("file_bytes") >= capacity * 0.9, "The project file is at least 90% full.");
             check(read("unavailable_15m") + read("unconfirmed_15m") > 0,
