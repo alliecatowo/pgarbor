@@ -19,6 +19,7 @@ import {
   Undo2,
 } from "lucide-react";
 import dynamic from "next/dynamic";
+import { ProjectImport } from "./project-import";
 import ProjectOverview from "./project-overview";
 import { RequestEmail } from "./email-login";
 import { WorkplaceLogin } from "./workplace-login";
@@ -191,7 +192,11 @@ export default function FreeWorkspace() {
   const [user, setUser] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, fail] = useState("");
-  const [verified, setVerified] = useState<number>();
+  const [verified, setVerified] = useState<{
+    owner: string;
+    revision: number;
+    imported: boolean;
+  }>();
   const [comparison, compare] = useState<{
     owner: string;
     head: number;
@@ -296,7 +301,12 @@ export default function FreeWorkspace() {
       setBusy(false);
     }
   }
-  async function restoreBackup(user: Account, name: string, backup: Check) {
+  async function restoreBackup(
+    user: Account,
+    name: string,
+    backup: Check,
+    imported = false,
+  ) {
     const result = await project(user, "PUT", name, backup.image, "backup");
     const revision = Number(result.headers.get("x-revision"));
     const latest = await me();
@@ -314,7 +324,7 @@ export default function FreeWorkspace() {
       throw Error(
         "The saved bytes differ from your backup. Keep your original file and check Projects.",
       );
-    setVerified(revision);
+    setVerified({ owner: user.owner, revision, imported });
   }
   async function version(
     account: Account,
@@ -994,6 +1004,16 @@ export default function FreeWorkspace() {
                 }
                 cloud={(branch) => void perform(() => openCloud(user, branch))}
               />
+              <ProjectImport
+                key={"import-" + user.owner + ":" + saved.revision}
+                username={user.username}
+                project={saved.name}
+                owner={user.owner}
+                revision={saved.revision}
+                disabled={busy}
+                perform={perform}
+                openPreview={(item) => openPreview(user.owner, item)}
+              />
               <TokenAccess
                 key={"sql-" + user.owner}
                 app
@@ -1007,9 +1027,14 @@ export default function FreeWorkspace() {
                   history.
                 </p>
               )}
-              {verified === saved.revision && (
-                <p role="status">Restored and verified against your backup.</p>
-              )}
+              {verified?.owner === user.owner &&
+                verified.revision === saved.revision && (
+                  <p role="status">
+                    {verified.imported
+                      ? "Imported and verified against your file."
+                      : "Restored and verified against your backup."}
+                  </p>
+                )}
               <section className="grid min-w-0 gap-3 rounded-xl border bg-white p-4 sm:p-5">
                 <div>
                   <h2 className="font-semibold">Recovery</h2>
@@ -1215,6 +1240,14 @@ export default function FreeWorkspace() {
                 </Button>
               </form>
 
+              <ProjectImport
+                key={"import-" + user.owner}
+                username={user.username}
+                project={null}
+                disabled={busy}
+                perform={perform}
+                create={(name, file) => restoreBackup(user, name, file, true)}
+              />
               {!user.workplace && !saved && (
                 <CloudBackup
                   key={"restore-" + user.owner}

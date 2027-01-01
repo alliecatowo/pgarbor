@@ -31,7 +31,7 @@ export type Check = {
 };
 
 // Open the file in a disposable engine. Never switch the active editor's branch.
-async function inspect(file: File): Promise<Check> {
+export async function inspect(file: File): Promise<Check> {
   if (!file.size || file.size > 1048576)
     throw Error("Choose a nonempty .pga file up to 1 MiB.");
   const image = await file.arrayBuffer();
@@ -504,14 +504,18 @@ export default function CloudBackup(props: Props) {
   );
 }
 
-function BackupPreview({
+export function BackupPreview({
+  importing,
   backup,
   owner,
   revision,
   disabled,
   perform,
   openPreview,
-}: Extract<Props, { source: string }> & { backup: Check }) {
+}: Pick<
+  Extract<Props, { source: string }>,
+  "owner" | "revision" | "disabled" | "perform" | "openPreview"
+> & { backup: Check; importing?: boolean }) {
   const [item, setItem] = useState<Preview>();
   const [error, setError] = useState("");
   async function upload(name: string) {
@@ -558,18 +562,24 @@ function BackupPreview({
     }
   }
   return (
-    <details className="rounded-lg border p-3">
+    <details open={importing || undefined} className="rounded-lg border p-3">
       <summary className="cursor-pointer font-medium">
-        Restore to preview
+        {importing ? "Import to preview" : "Restore to preview"}
       </summary>
-      <p className="my-2 text-xs">
-        Upload all decrypted branches and snapshots to a private copy for 24
-        hours. The key stays here. This uses one of two preview slots and leaves
-        your project unchanged.
-      </p>
+      {!importing && (
+        <p className="my-2 text-xs">
+          Upload all decrypted branches and snapshots to a private copy for 24
+          hours. The key stays here. This uses one of two preview slots and
+          leaves your project unchanged.
+        </p>
+      )}
       {item ? (
         <div className="grid gap-2">
-          <p role="status">Preview verified against your backup.</p>
+          <p role="status">
+            {importing
+              ? "Preview verified against your file."
+              : "Preview verified against your backup."}
+          </p>
           <p className="text-xs">
             Run a query and choose Recover rows to copy selected results into
             your project.
@@ -578,7 +588,7 @@ function BackupPreview({
             disabled={disabled}
             onClick={() => void perform(() => openPreview(item))}
           >
-            Open restored preview
+            {importing ? "Open imported preview" : "Open restored preview"}
           </Button>
         </div>
       ) : (
@@ -591,13 +601,15 @@ function BackupPreview({
           }}
         >
           <label>
-            Backup preview name
+            {importing ? "Imported preview name" : "Backup preview name"}
             <Input
               name="name"
               required
               maxLength={40}
               pattern="(?![Pp][Rr]-)[a-zA-Z0-9][a-zA-Z0-9_\-]{0,39}"
-              defaultValue={"backup-" + backup.hash.slice(0, 8)}
+              defaultValue={
+                (importing ? "import-" : "backup-") + backup.hash.slice(0, 8)
+              }
               disabled={disabled}
             />
           </label>

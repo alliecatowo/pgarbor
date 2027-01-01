@@ -24,9 +24,11 @@ function sample(branch: BackupBranch) {
 
 export default function BackupQuery({
   image,
+  importing,
   query,
   branches,
 }: {
+  importing?: boolean;
   query?: Entry;
   image: ArrayBuffer;
   branches: BackupBranch[];
@@ -84,14 +86,14 @@ export default function BackupQuery({
   return (
     <details className="min-w-0 rounded-lg border p-3">
       <summary className="cursor-pointer font-medium">
-        Query backup locally
+        {importing ? "Test SQL locally" : "Query backup locally"}
       </summary>
       <p className="my-3 text-xs text-muted-foreground">
         Each run starts with a fresh copy. Changes are discarded. Only the last
         result is shown, up to 100 rows.
       </p>
       <label className="flex items-center gap-2 text-xs">
-        <GitBranch size={14} /> Backup branch
+        <GitBranch size={14} /> {importing ? "Import branch" : "Backup branch"}
         <select
           className="min-w-0 flex-1 rounded border p-1"
           disabled={busy}
@@ -141,7 +143,7 @@ export default function BackupQuery({
       )}
       <div className="my-3 overflow-hidden rounded-md border">
         <Editor
-          label="Backup SQL"
+          label={importing ? "Import SQL" : "Backup SQL"}
           schema={branch.schema}
           value={sql}
           onChange={edit}

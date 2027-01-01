@@ -52,6 +52,8 @@ mise exec -- target/debug/pgarbor exec target/shop-dev.pga -c 'SELECT COUNT(*) F
 
 All tables land in the local public schema. Quote mixed-case names in SQL. Compare a few application results against your source snapshot, then [create a branch](/docs/branching/) for the next schema change.
 
+For a disposable file up to 1 MiB, [test SQL locally and import into Cloud](/docs/platform/#import-a-local-database). Choose a new project or a private preview of your own data.
+
 ## Understand a refusal
 
 - **Connection or read failed** — Check the service name, reader access, schema spelling and table names. The task sets an eight-second connection timeout, a three-second lock timeout and a 15-second statement timeout.
