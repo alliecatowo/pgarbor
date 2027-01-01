@@ -1,3 +1,4 @@
+import { comparisons } from "./(site)/compare/comparisons";
 import docs from "@/docs.json";
 export default function sitemap() {
   return [
@@ -6,6 +7,7 @@ export default function sitemap() {
     "/architecture/",
     "/why/",
     "/compare/",
+    ...comparisons.map(({ slug }) => "/compare/" + slug + "/"),
     "/features/",
     "/cloud/",
     "/previews/",

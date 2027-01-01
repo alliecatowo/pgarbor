@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import Link from "next/link";
 import { ArrowDownRight, Database, GitBranch, Server } from "lucide-react";
+import { comparisons } from "./comparisons";
 import { Frame } from "../frame";
 import { starters } from "@/lib/starters";
 
 export const metadata = {
-  title: "PGArbor vs SQLite vs PostgreSQL",
+  title: "Compare PGArbor with Neon, Supabase, SQLite, Turso and PostgreSQL",
   description:
     "Choose a database for local storage, branch previews or shared workloads. Try the same seat pricing change with a downloadable SQL fixture.",
   alternates: { canonical: "/compare/" },
@@ -18,7 +19,7 @@ export default function Compare() {
   return (
     <Frame>
       <div className="bound product-page">
-        <p className="kicker">PGArbor · SQLite · PostgreSQL</p>
+        <p className="kicker">Database comparisons</p>
         <h1>
           Which database <em>fits the job?</em>
         </h1>
@@ -62,6 +63,23 @@ export default function Compare() {
               <h2>{title}</h2>
               <p>{body}</p>
             </a>
+          ))}
+        </nav>
+        <nav
+          aria-label="Detailed comparisons"
+          className="mb-10 grid gap-3 sm:grid-cols-2"
+        >
+          {comparisons.map(({ name, slug, heading }) => (
+            <Link
+              key={slug}
+              href={"/compare/" + slug + "/"}
+              className="rounded-xl border border-emerald-900/15 p-5 hover:bg-emerald-50"
+            >
+              <strong className="text-lg text-emerald-900">
+                PGArbor vs {name} →
+              </strong>
+              <p className="mt-1">{heading}</p>
+            </Link>
           ))}
         </nav>
         <section className="chapter-copy">
