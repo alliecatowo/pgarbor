@@ -628,17 +628,19 @@ gh api 'repos/{owner}/{repo}' --jq '[.full_name, .id, .owner.id] | @tsv'
 4. Choose **Install workflows → Download Git patch** for that repository. The patch includes both preview workflows for PR previews, the check workflow for preview SQL checks and the [manual SQL workflow](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-cloud.yml) for SQL access. Opt into [migration imports](#import-files-from-github) only if you want to send selected PR files to PGArbor.
 5. Move the patch to the repository root on a new branch. Inspect the contents and run the displayed `git apply --check` and `git apply` commands. These patches add files under `.github/workflows/`. If files already exist, compare them manually. Commit only the workflow files, review their permissions and merge to main. No credentials or connection IDs are included in the patch.
 6. For previews, [set the repository variable](#database-previews) from **Configure PR previews** after the workflows land on main.
-7. For SQL access, run the workflow from the Actions tab on main, or use the command below. Approve the environment deployment if required.
+7. For SQL access, expand **Check main at revision** on the connected repository. Review the saved project revision, then choose **Copy SQL check**. The command targets the selected repository even when your terminal is in a different checkout. Approve the environment deployment if required. Update older copies of `pgarbor-cloud.yml` before passing a revision.
 
 ```sh
-gh workflow run pgarbor-cloud.yml --ref main -f connection=YOUR_CONNECTION_ID
+gh workflow run pgarbor-cloud.yml --repo OWNER/REPO --ref main -f connection=YOUR_CONNECTION_ID -f revision=7
 ```
+
+Replace `7` with the saved project revision. GitHub binds that revision and the connection ID into the token audience. If another save wins before admission, the job stops with HTTP 409 without spending a SQL request. Refresh Projects and review the change before dispatching again. A successful check describes the copy admitted at that revision. It cannot prevent a later save.
 
 The example checks a SQL result and verifies that a second use of the token fails. To check your own migration, edit the fixed SQL and assertion together on a reviewed branch. Keep untrusted code, inputs and PR checkouts out of the job. Never print credentials or customer data. Each batch consumes one Cloud SQL request and appears under **Activity** as **GitHub Actions**. Changes are discarded, including committed transactions. The job cannot save, change branches, download a database image or administer the account.
 
 Each connection lasts 30 days. **Revoke access** stops new requests and deletes that connection’s previews and reviews. Already admitted requests can finish. Project deletion removes all connections. To change permissions or renew, download any previews you need, revoke and reconnect. Update the repository variable with the new ID. Signing out leaves connections active.
 
-The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection` and `sql`. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#` and the connection ID. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
+The endpoint accepts only a JSON POST to `https://pgarbor.vercel.app/api/free/github/query` with `connection`, `sql` and a positive integer `revision` for pinned runs. Send a fresh [GitHub OIDC token](https://docs.github.com/en/actions/reference/security/oidc) as a Bearer token with audience equal to the endpoint followed by `#CONNECTION_ID/main/REVISION`. Older workflows that omit the revision use `#CONNECTION_ID` and check the latest save at dispatch processing. Each token is single-use. Custom issuers or custom subject templates outside the standard repository and environment formats are unsupported.
 
 ### Track account usage
 

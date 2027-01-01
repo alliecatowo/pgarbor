@@ -627,7 +627,14 @@ const repos = await connections();
 const api = repos.find((c) => c.repository === "studio/api"),
   web = repos.find((c) => c.repository === "studio/web"),
   other = repos.find((c) => c.repository === "studio/other");
-const signed = (repo, action = "open", as = repo) => {
+const signed = (
+  repo,
+  action = "open",
+  as = repo,
+  revision,
+  audienceRevision = revision,
+  jti,
+) => {
   const sql = action === "query",
     url = sql ? endpoint.replace("preview", "query") : endpoint;
   const payload = {
@@ -640,19 +647,24 @@ const signed = (repo, action = "open", as = repo) => {
       "/.github/workflows/" +
       (sql ? "pgarbor-cloud" : "pgarbor-preview") +
       ".yml@refs/heads/main",
-    aud: url + "#" + repo.id,
+    aud:
+      url +
+      "#" +
+      repo.id +
+      (audienceRevision === undefined ? "" : "/main/" + audienceRevision),
   };
   return request(
     payload,
     sql
       ? {
           connection: repo.id,
+          revision,
           number: undefined,
           action: undefined,
           sql: "SELECT 1",
         }
       : { connection: repo.id, action },
-    undefined,
+    jti,
     {},
     url,
   );
@@ -662,6 +674,24 @@ assert.equal((await signed(other)).status, 403);
 assert.equal((await signed(api, "query")).status, 403);
 env.COMPUTE.query = async () => ({ results: [{ total: 1 }] });
 assert.equal((await signed(web, "query")).status, 200);
+const used = () =>
+  db.prepare("SELECT used FROM query_budget WHERE owner='alice'").get().used;
+const beforePinned = used();
+for (const revision of [0, -1, 1.5, "4", null, Number.MAX_SAFE_INTEGER + 1])
+  assert.equal((await signed(web, "query", web, revision)).status, 400);
+assert.equal((await signed(web, "query", web, 4, 3)).status, 403);
+assert.equal((await signed(web, "query", web, undefined, 4)).status, 403);
+assert.equal((await signed(web, "query", web, 3)).status, 409);
+assert.equal(used(), beforePinned);
+const once = crypto.randomUUID();
+const pinned = await signed(web, "query", web, 4, 4, once);
+assert.equal(pinned.status, 200);
+assert.equal((await pinned.json()).revision, 4);
+assert.equal((await signed(web, "query", web, 4, 4, once)).status, 403);
+assert.equal(used(), beforePinned + 1);
+console.log(
+  "GitHub main revision pin, stale admission, audience binding and replay passed",
+);
 assert.equal(
   db
     .prepare(

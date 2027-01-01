@@ -7,6 +7,10 @@ on:
         description: PGArbor connection ID
         required: true
         type: string
+      revision:
+        description: Saved PGArbor project revision to check on main
+        required: true
+        type: string
 permissions: {}
 jobs:
   query:
@@ -20,14 +24,18 @@ jobs:
       - name: Test an isolated SQL batch and verify single-use access
         env:
           CONNECTION: ${{ inputs.connection }}
+          REVISION: ${{ inputs.revision }}
         shell: bash
         run: |
           node --input-type=module <<'JS'
           const connection = process.env.CONNECTION;
           if (!/^[a-f0-9-]{36}$/.test(connection)) throw Error("Invalid connection ID");
+          const revision = Number(process.env.REVISION);
+          if (!Number.isSafeInteger(revision) || revision < 1 || String(revision) !== process.env.REVISION)
+            throw Error("Use the positive revision shown in PGArbor Projects");
           const endpoint = "https://pgarbor.vercel.app/api/free/github/query";
           const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-          url.searchParams.set("audience", endpoint + "#" + connection);
+          url.searchParams.set("audience", endpoint + "#" + connection + "/main/" + revision);
           const identity = await fetch(url, {
             headers: { authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
             redirect: "error"
@@ -37,11 +45,14 @@ jobs:
           const send = () => fetch(endpoint, {
             method: "POST", redirect: "error",
             headers: { authorization: "Bearer " + value, "content-type": "application/json" },
-            body: JSON.stringify({ connection, sql: "SELECT 21 * 2 AS answer" })
+            body: JSON.stringify({ connection, revision, sql: "SELECT 21 * 2 AS answer" })
           });
           const result = await send();
+          if (result.status === 409) throw Error("Project changed. Review the saved revision in PGArbor before retrying.");
           if (!result.ok) throw Error("Cloud SQL returned HTTP " + result.status);
-          if ((await result.json()).results[0].rows[0][0] !== "42") throw Error("Wrong SQL result");
+          const report = await result.json();
+          if (report.revision !== revision) throw Error("Unexpected database revision");
+          if (report.results[0].rows[0][0] !== "42") throw Error("Wrong SQL result");
           if ((await send()).status !== 403) throw Error("Expected token reuse to fail");
-          console.log("Cloud SQL succeeded and rejected token reuse.");
+          console.log("Checked main at revision " + revision + " and verified single-use access.");
           JS
