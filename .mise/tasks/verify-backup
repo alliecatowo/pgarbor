@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Check an extracted encrypted GitHub backup offline and test its branches"
+set -euo pipefail
+exec node console/scripts/verify-backup.mjs "$@"

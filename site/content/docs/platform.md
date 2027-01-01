@@ -842,6 +842,45 @@ For an independent comparison, open **Projects → Back up & verify → Daily ba
 4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check and query an important record on each branch. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
 5. Wait for **Restored and verified against your backup**. PGArbor reads the restored file back and compares its hash. Open **Cloud SQL** and query known records on each important branch before resuming work.
 
+#### Automate an offline backup check
+
+An upload confirmation records a delivery. To find out whether you can still decrypt the file and read the records you care about, run the verifier on a trusted machine that holds your recovery key. Keep the key outside the project repository and GitHub Actions.
+
+**Prepare once while online.** In the PGArbor checkout, install the console dependencies and build the local engine. Repeat after updating the checkout.
+
+```sh
+mise exec -- pnpm --dir console install --frozen-lockfile
+mise run wasm
+```
+
+**Check the download.** Extract the [scheduled backup](#schedule-daily-backups) into a fresh directory. Supply the directory containing `manifest.json` and `project.pga.age`, then the path to your single age identity. With the dependencies and engine installed, verification works without a PGArbor account session or network connection.
+
+```sh
+mise run verify-backup -- "$HOME/backups/latest" "$HOME/keys/recovery.key"
+```
+
+For the latest confirmed upload, open **Daily backups with GitHub → Refresh backup status → Verify this download offline**. Use that command with your paths to check the revision and encrypted SHA-256 against the separate confirmation. Without those flags the verifier relies on the included unsigned manifest. Only use artifacts from a trusted workflow. The default freshness limit is 36 hours from the manifest receipt time. For an older archive, set an explicit limit such as `--max-age-hours 168`.
+
+**Test known data.** Keep a trusted JSON file outside the archive. For example, these checks fit the [subscriptions starter](/templates/) after raising the Team price on the preview branch.
+
+```json
+[
+  {"branch":"main","sql":"SELECT monthly_usd = 12 FROM plans WHERE name = 'Team'"},
+  {"branch":"preview","sql":"SELECT monthly_usd = 16 FROM plans WHERE name = 'Team'"}
+]
+```
+
+```sh
+mise run verify-backup -- "$HOME/backups/latest" "$HOME/keys/recovery.key" \
+  --checks "$HOME/checks/subscriptions.json"
+```
+
+The verifier opens every branch and queries the public column catalog. Each optional check runs in a fresh in-memory copy and must return exactly one row with one Boolean true. A missing branch, empty result, null or extra result fails the drill. Use up to 16 checks, 8,192 characters each, in a file up to 64 KiB. The verifier discards writes and creates no plaintext database file. It does not scan every stored page or restore the hosted project. Also practice a [restore to a private preview](#restore-a-backup-to-a-private-preview).
+
+**Monitor the result.** Have your scheduler run the command after your own artifact download job. The verifier reads local files only. Alert on a nonzero exit and on missed runs. Default JSON reports the failing stage and, for a failed SQL check, its one-based index. The verifier omits SQL, row values, names and key contents. Keep shell logs private because paths and arguments may appear there.
+
+Add `--prometheus` to emit metrics on standard output. If using a textfile collector, publish the output by atomic rename even on verification failure. Keep the original exit status. Alert on `pgarbor_backup_verify_success == 0`, an absent sample, or `time() - pgarbor_backup_verify_timestamp_seconds > 129600` for a daily job. Successful checks also report the manifest receipt time and the number of SQL checks. The 60-second worker deadline covers decryption and branch checks. Set an outer job timeout for installation, downloads and filesystem stalls.
+
 #### Restore a backup to a private preview
 
 Use this to recover a few missing records after the original save leaves history. Your current project and its save history stay intact while you inspect the copy.

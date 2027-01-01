@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -77,6 +78,35 @@ export async function checkArchive(id, key, data, status) {
     assert.ok(plain.stdout.equals(data));
     console.log(
       "Artifact revision, digest, standalone decryption and exact bytes verified",
+    );
+    const checks = join(dir, "trusted-checks.json");
+    writeFileSync(
+      checks,
+      JSON.stringify([
+        { branch: "main", sql: "SELECT id=41 FROM cloud_test" },
+        { branch: "review", sql: "SELECT id=42 FROM cloud_test" },
+      ]),
+      { flag: "wx", mode: 0o600 },
+    );
+    const verified = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./verify-backup.mjs", import.meta.url)),
+        dir,
+        key,
+        "--revision",
+        String(delivery.confirmed_revision),
+        "--sha256",
+        delivery.confirmed_digest,
+        "--checks",
+        checks,
+      ],
+      { encoding: "utf8", timeout: 70000 },
+    );
+    assert.equal(verified.status, 0);
+    assert.equal(JSON.parse(verified.stdout).checks, 2);
+    console.log(
+      "Offline branch checks passed against the confirmed GitHub download",
     );
     return { bytes, manifest };
   } finally {
