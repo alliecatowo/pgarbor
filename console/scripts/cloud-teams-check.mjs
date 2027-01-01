@@ -407,6 +407,9 @@ try {
     );
   } else if (process.argv.includes("--editing")) {
     await a.page.getByLabel("Confirm sharing password").fill(password);
+    const duration = a.page.getByLabel("Access duration");
+    await expect(duration).toHaveValue("60");
+    await duration.selectOption("15");
     await a.click("Grant editor access");
     await expect(a.page.getByText("Revoke editing")).toBeVisible();
     await a.page.keyboard.press("Escape");
@@ -431,7 +434,8 @@ try {
       ).status(),
     ).toBe(409);
     await b.click("Refresh teams");
-    const { editor, recipient } = (await b.list()).members[0];
+    const { editor, recipient, editorExpires } = (await b.list()).members[0];
+    expect(Math.abs(editorExpires - Date.now() / 1000 - 900)).toBeLessThan(120);
     expect(editor).toBeTruthy();
     const query = (c, head, sql = "SELECT * FROM cloud_test", save = false) =>
       c.api.post("/api/free/teams/query", {
@@ -520,10 +524,15 @@ try {
     );
   } else {
     await a.page.getByLabel("Confirm sharing password").fill(password);
+    await a.page.getByLabel("Access duration").selectOption("240");
     await a.click("Share this save");
     await expect(a.page.getByText("Stop sharing")).toBeVisible();
     await b.click("Refresh teams");
     await expect(b.page.getByText("Download save")).toBeVisible();
+    const shared = (await b.list()).members.find((m) => m.id === target);
+    expect(Math.abs(shared.expires - Date.now() / 1000 - 14400)).toBeLessThan(
+      120,
+    );
     for (const { page } of [a, b])
       expect(
         await page

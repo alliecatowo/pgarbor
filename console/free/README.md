@@ -4,6 +4,10 @@
 
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
+## Timed team grants
+
+Deploy the Worker before publishing the console. Timed download and editor grants use the existing expiry columns. Older Workers reject the new actions and continue to enforce deadlines already stored. No migration is needed.
+
 ## Connection limits
 
 Apply D1 migration 0039 before deploying the Worker, then publish the console. The legacy authorization view excludes capped connections so a Worker rollback denies those requests. Restore the metering Worker to resume them. Existing connections continue to share account limits. Replace a grant to change its cap.
