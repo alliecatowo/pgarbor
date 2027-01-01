@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
+import { Decrypter } from "age-encryption";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { cleanup } from "./cloud-test-cleanup.mjs";
@@ -138,6 +139,59 @@ try {
     .getByText("Backup key", { exact: true })
     .filter({ visible: true });
   await expect(key).toBeVisible();
+  await page.getByText("Export account records", { exact: true }).click();
+  async function saveFile(name) {
+    const [file] = await Promise.all([
+      page.waitForEvent("download"),
+      click(name),
+    ]);
+    const data = await readFile(await file.path());
+    await file.delete();
+    return data;
+  }
+  const identity = (await saveFile("Create account export key"))
+    .toString()
+    .trim()
+    .split("\n")
+    .at(-1);
+  const exportButton = "Download encrypted records";
+  const requests = [];
+  await page.route("**/api/free/pilot-interest", async (route) => {
+    requests.push(route.request().headers()["x-workspace-owner"]);
+    await route.continue({
+      headers: {
+        ...route.request().headers(),
+        "x-workspace-owner": "stale-owner",
+      },
+    });
+  });
+  const stale = page.waitForResponse((r) =>
+    r.url().endsWith("/api/free/pilot-interest"),
+  );
+  await click(exportButton);
+  expect((await stale).status()).toBe(409);
+  await expect(page.getByText(/No partial report/)).toBeVisible();
+  expect(requests[0]).toBeTruthy();
+  await page.unroute("**/api/free/pilot-interest");
+  const encrypted = await saveFile(exportButton);
+  const reader = new Decrypter();
+  reader.addIdentity(identity);
+  const plaintext = await reader.decrypt(encrypted, "text");
+  const records = JSON.parse(plaintext);
+  expect(records.format).toBe("pgarbor-account-records-v1");
+  expect(records.username).toBe(username);
+  expect(records.signIn.passkeys[0].name).toBe("Backup key");
+  expect(records.signIn.sessions.some((s) => s.current)).toBe(true);
+  expect(
+    records.securityEvents.some((e) => e.action === "Password changed"),
+  ).toBe(true);
+  expect(records.usage.daily_limit).toBe(120);
+  expect(records.pilotInterest).toBeNull();
+  for (const value of [password, newPassword, identity, code, requests[0]])
+    expect(plaintext.includes(value)).toBe(false);
+  console.log(
+    "Account export, stale account refusal and age decryption passed",
+  );
   let prompt = "";
   page.once("dialog", async (d) => {
     prompt = d.message();

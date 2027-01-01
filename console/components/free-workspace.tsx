@@ -26,6 +26,7 @@ import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { RecoverPassword } from "./account-recovery";
 import { AccountRemoval } from "./account-removal";
+import { AccountRecords } from "./account-records";
 import { AccountSecurity } from "./account-security";
 import { reviewTarget, ReviewLanding } from "./review-link";
 import { CloudTeams, type SharedProject } from "./cloud-teams";
@@ -1308,6 +1309,15 @@ export default function FreeWorkspace() {
               />
             )}
 
+            {!user.workplace && (
+              <AccountRecords
+                key={"records-" + user.owner}
+                owner={user.owner}
+                username={user.username}
+                busy={busy}
+                perform={perform}
+              />
+            )}
             <a
               className="text-sm underline"
               href="/trust/deletion/"

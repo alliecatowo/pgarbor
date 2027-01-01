@@ -86,6 +86,23 @@ The rolling history retains up to 200 events per personal account starting when 
 
 History records successful state changes. It omits failed attempts, actor attribution, email addresses, token values, IP addresses, repository names and SQL text. It cannot establish who performed an action or serve as an immutable compliance archive. Workplace sign-in records belong with your identity provider.
 
+### Export account records
+
+In [Projects](/console), open **Account settings → Export account records** on a personal account. This works even without a project.
+
+1. Enter a public age recipient beginning with `age1`, or choose **Create account export key**. The latter downloads a new private key and fills in the matching public recipient. Store the key separately from the report.
+2. Choose **Download encrypted records**. The browser requests the records for your signed-in account and encrypts them locally. If any request fails, refresh Projects and retry.
+3. Verify the report before deleting your account. With the age CLI installed, substitute your key filename below. This creates a sensitive plaintext file. Use a private directory and keep it out of source control.
+
+```sh
+umask 077
+age --decrypt -i pgarbor-example.key -o account.json pgarbor-account.json.age
+```
+
+The JSON format `pgarbor-account-records-v1` includes your username, linked sign-in methods, verified login address if present, session device labels and dates, passkey labels and dates, recovery expiry, up to 200 security events, the current storage summary, up to 31 days of usage and any active pilot preference. The start and finish times bound separate reads. A change during download can appear in one section before another.
+
+This is a personal report. It cannot restore an account. It excludes passwords, recovery codes, session identifiers, private keys, database contents, SQL and project grants. Keep a separate [access review](#review-project-access), [query archive](#back-up-and-restore-saved-queries) and [database backup](#restore-from-a-downloaded-backup).
+
 ### Organization sign-in
 
 The hosted preview supports operator-configured OpenID Connect providers. **Sign in with SSO** appears when a provider has been configured. Ask your administrator for the organization sign-in code. A team invitation code serves a different purpose and expires after 15 minutes.

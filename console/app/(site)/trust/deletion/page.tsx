@@ -151,6 +151,14 @@ export default function Deletion() {
               If anything looks unfamiliar, stop and refresh Projects.
             </p>
             <p>
+              Before closing the account,{" "}
+              <Link href="/docs/platform/#export-account-records">
+                export your account records
+              </Link>{" "}
+              and verify the download. Keep database and saved query backups
+              separately.
+            </p>
+            <p>
               To continue, enter your PGArbor password, choose{" "}
               <strong>Delete account permanently</strong> and confirm.
             </p>
