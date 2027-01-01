@@ -21,6 +21,7 @@ import {
 } from "../free/previews.mjs";
 import worker from "../free/worker.mjs";
 import { plan } from "../free/plans.mjs";
+import { activity } from "../free/activity.mjs";
 import { cloudQuery } from "../free/query.mjs";
 const { publicKey, privateKey } = await generateKeyPair("RS256");
 env.AUTH_SECRET = crypto.randomUUID();
@@ -358,6 +359,11 @@ assert.equal(
 );
 db.exec("DELETE FROM integration_pause");
 assert.equal((await check({}, {}, "check")).status, 200);
+const recent = async (owner) =>
+  (await (await activity(env.DB, owner)).json()).events;
+const previewEvent = (await recent("alice"))[0];
+assert.equal(previewEvent.preview, "pr-42");
+assert.deepEqual(previewEvent.github, { run: "55", attempt: "1", revision: 1 });
 assert.equal((await check({}, {}, "check")).status, 403);
 assert.equal(
   db.prepare("SELECT revision FROM cloud_preview WHERE id=?").get(id).revision,
@@ -641,6 +647,8 @@ const signed = (
     repository: as.repository,
     repository_id: as.repository_id,
     sub: "repo:" + as.repository + ":environment:pgarbor-cloud",
+    run_id: "9007199254740993",
+    run_attempt: "2",
     event_name: sql ? "workflow_dispatch" : "workflow_run",
     workflow_ref:
       as.repository +
@@ -689,6 +697,18 @@ assert.equal(pinned.status, 200);
 assert.equal((await pinned.json()).revision, 4);
 assert.equal((await signed(web, "query", web, 4, 4, once)).status, 403);
 assert.equal(used(), beforePinned + 1);
+const mainEvent = (await recent("alice"))[0];
+assert.deepEqual(mainEvent.github, {
+  run: "9007199254740993",
+  attempt: "2",
+  revision: 4,
+});
+assert.equal(mainEvent.repository, "studio/web");
+assert.equal(mainEvent.requestId, pinned.headers.get("x-pgarbor-request-id"));
+assert.equal(
+  (await recent("bob")).some((e) => e.github?.run === "9007199254740993"),
+  false,
+);
 console.log(
   "GitHub main revision pin, stale admission, audience binding and replay passed",
 );

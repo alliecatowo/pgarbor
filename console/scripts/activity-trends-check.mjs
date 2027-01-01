@@ -4,6 +4,7 @@ import {
   healthSignals,
   inCondition,
   incidentReport,
+  matchesRequest,
   summarize,
   trends,
 } from "../lib/activity-trends.ts";
@@ -66,6 +67,7 @@ const privateEvent = {
   branch: "private",
   preview: "private",
   repository: "private",
+  github: { run: "55", attempt: "2", revision: 17 },
   client: "private",
   rows: 999,
 };
@@ -84,6 +86,29 @@ assert.deepEqual(incidentReport(midnight, [privateEvent]), {
     },
   ],
 });
+
+const workflow = {
+  repository: "Studio/web",
+  github: { run: "9007199254740993", attempt: "2", revision: 4 },
+};
+const runUrl = "https://github.com/studio/web/actions/runs/9007199254740993";
+for (const text of [
+  runUrl,
+  runUrl + "/",
+  runUrl + "?attempt=all",
+  runUrl + "/attempts/2",
+  "run:9007199254740993",
+])
+  assert.equal(matchesRequest(workflow, text), true);
+for (const text of [
+  runUrl + "/attempts/1",
+  runUrl + "0",
+  runUrl.replace("studio", "other"),
+  "run:900719925474099",
+])
+  assert.equal(matchesRequest(workflow, text), false);
+assert.equal(matchesRequest({ repository: "Studio/web" }, runUrl), false);
+assert.equal(matchesRequest({ requestId: "abc123" }, " ABC "), true);
 
 const signals = (items) =>
   healthSignals(items, midnight).map((x) => x.condition);

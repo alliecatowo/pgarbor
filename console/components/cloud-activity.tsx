@@ -3,6 +3,8 @@
 import { ActivityChart } from "./activity-chart";
 import {
   incidentReport,
+  matchesRequest,
+  type RunContext,
   conditions,
   healthSignals,
   inCondition,
@@ -42,13 +44,11 @@ const outcomes = {
   unavailable: "Unavailable",
   pending: "Pending",
 };
-type Event = {
-  requestId?: string | null;
+type Event = RunContext & {
   cpuMs?: number | null;
   editor?: string;
   reviewer?: string;
   preview?: string;
-  repository?: string;
   team?: string;
   branch?: string;
   started: number;
@@ -117,14 +117,13 @@ export default function CloudActivity({
   }
   const events = usage?.events ?? [];
 
-  const prefix = search.trim().toLowerCase();
   const signals = healthSignals(events, usage?.now ?? 0);
   const matching = events.filter(
     (e) =>
       (!signal || inCondition(e, usage?.now ?? 0, signal)) &&
       (!operation || e.operation === operation) &&
       (!source || (e.editor || e.reviewer ? "team" : e.source) === source) &&
-      (!prefix || e.requestId?.startsWith(prefix)),
+      matchesRequest(e, search),
   );
   const chart = trends(matching, usage?.now ?? 0, period, metric);
   const visible = matching.filter(
@@ -315,12 +314,12 @@ export default function CloudActivity({
                   </select>
                 </label>
                 <label className="grid min-w-0 gap-1">
-                  Request ID
+                  Request ID or run URL
                   <Input
                     type="search"
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder="Paste ID or prefix"
+                    placeholder="ID, prefix or GitHub run URL"
                     value={search}
                     onChange={(e) => find(e.target.value)}
                     className="font-mono"
@@ -412,7 +411,7 @@ export default function CloudActivity({
                   operation,
                   order,
                   source,
-                  prefix,
+                  search,
                   selected,
                   errorsOnly,
                 ])}
@@ -444,6 +443,21 @@ export default function CloudActivity({
                         {e.repository && (
                           <small className="block break-all">
                             Repository · {e.repository}
+                          </small>
+                        )}
+                        {e.github && e.repository && (
+                          <small className="block break-all">
+                            <a
+                              className="underline underline-offset-2"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              href={`https://github.com/${e.repository}/actions/runs/${e.github.run}/attempts/${e.github.attempt}`}
+                            >
+                              Run {e.github.run} · Attempt {e.github.attempt} ↗
+                            </a>
+                            <span className="block">
+                              main · Revision {e.github.revision}
+                            </span>
                           </small>
                         )}
                         {e.preview && (

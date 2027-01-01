@@ -4,6 +4,10 @@
 
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
+## GitHub run history
+
+Apply migration 0038 to pgarbor-free before publishing the Worker, then publish the console. Activity records the verified run and attempt as decimal strings alongside the database revision at admission. Existing rows stay null. The columns can stay in place on rollback. [Find a GitHub Actions run](../../site/content/docs/platform.md#find-a-github-actions-run) covers links, filters and export visibility.
+
 ## Paid pilot interest
 
 Apply migration 0037 to pgarbor-free before deploying the gateway and then Next.js. On the production [pricing page](https://pgarbor.vercel.app/pricing/#pilot), **Manage pilot interest** checks the personal session. The estimator stays separate. Nothing is saved until the signed-in user submits a plan, term and workflow. The gateway checks the displayed amount against the same proposed catalog and stores the selected term price in USD cents. Workplace profiles are excluded.

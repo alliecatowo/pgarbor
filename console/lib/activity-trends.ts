@@ -135,3 +135,24 @@ export function healthSignals(events: Measurement[], now: number) {
     return [{ condition, message }];
   });
 }
+
+export type RunContext = {
+  requestId?: string | null;
+  repository?: string;
+  github?: { run: string; attempt: string; revision: number };
+};
+
+export function matchesRequest(event: RunContext, search: string) {
+  const text = search.trim().toLowerCase();
+  if (!text || event.requestId?.startsWith(text)) return true;
+  if (!event.github || !event.repository) return false;
+  const { run, attempt } = event.github;
+  if (text === "run:" + run) return true;
+  const base =
+    "https://github.com/" +
+    event.repository.toLowerCase() +
+    "/actions/runs/" +
+    run;
+  const path = text.split(/[?#]/, 1)[0].replace(/\/$/, "");
+  return path === base || path === base + "/attempts/" + attempt;
+}

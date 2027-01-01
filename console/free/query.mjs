@@ -204,6 +204,12 @@ export async function cloudQuery(
     change?.kind ?? (input.save ? "save" : input.sql || files ? "run" : "open");
   // Use one UTC date and revision for both statements even across midnight.
   const day = row.today;
+  // Only verified Actions claims can identify a workflow. A console query
+  // against a GitHub-created preview has a repository but no workflow.
+  const workflow =
+    repository && source.run && source.attempt
+      ? [source.run, source.attempt, head]
+      : [null, null, null];
   const [events, budgets] = await env.DB.batch([
     client && !preview
       ? env.DB.prepare(
@@ -213,8 +219,8 @@ export async function cloudQuery(
         ).bind(operation, client, input.branch, ...keys, day, day)
       : preview
         ? env.DB.prepare(
-            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id,request_id)
-       SELECT owner,?,?,name,?,?,?,repository,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
+            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id,github_run,github_attempt,github_revision,request_id)
+       SELECT owner,?,?,name,?,?,?,repository,?,?,?,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
        AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id,request_id`,
           ).bind(
             operation,
@@ -223,6 +229,7 @@ export async function cloudQuery(
             review?.team ?? null,
             review || files || client || source.check ? input.branch : null,
             client ?? null,
+            ...workflow,
             ...keys,
             review?.actor ?? owner,
             day,
@@ -241,6 +248,7 @@ export async function cloudQuery(
               Number(rewind),
               repository ? "github" : "console",
               repository,
+              ...workflow,
               owner,
               head,
               day,
