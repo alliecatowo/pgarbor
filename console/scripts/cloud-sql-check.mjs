@@ -170,6 +170,19 @@ try {
   const second = page.getByRole("region", { name: "pgarbor-fixture/web" });
   await expect(second).toBeVisible();
   await expect(second.getByText("SQL access")).toBeVisible();
+  await second
+    .getByText("Check main at revision " + headers["x-revision"])
+    .click();
+  await expect(
+    second
+      .locator("code")
+      .filter({ hasText: "gh workflow run pgarbor-cloud.yml" }),
+  ).toHaveText(
+    "gh workflow run pgarbor-cloud.yml --repo='pgarbor-fixture/web' --ref main -f connection='" +
+      (await second.getByLabel("Connection ID").inputValue()) +
+      "' -f revision=" +
+      headers["x-revision"],
+  );
   await second.getByText("Install workflows").click();
   await checkPatch(page, second, ["cloud"]);
   console.log(

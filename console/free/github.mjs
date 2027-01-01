@@ -114,7 +114,13 @@ export async function verifyJob(
   rule,
   origin,
   keys = github,
-  { preview = false, importing = false, check, backup = false } = {},
+  {
+    preview = false,
+    importing = false,
+    check,
+    mainRevision,
+    backup = false,
+  } = {},
 ) {
   const audience =
     origin +
@@ -122,6 +128,7 @@ export async function verifyJob(
     (backup ? "backup" : check ? "check" : preview ? "preview" : "query") +
     "#" +
     rule.id +
+    (mainRevision === undefined ? "" : "/main/" + mainRevision) +
     (backup === "confirm" ? "/confirm" : "") +
     (check
       ? "/" +
@@ -227,22 +234,19 @@ export async function job(request, env, query, attribute) {
       : typeof input.sql !== "string" ||
         !input.sql.trim() ||
         input.sql.length > 8192 ||
+        ((check || input.revision !== undefined) &&
+          (!Number.isSafeInteger(input.revision) || input.revision < 1)) ||
         (check &&
           (!uuid(input.preview) ||
             (input.approvedHead !== undefined &&
               (typeof input.approvedHead !== "string" ||
                 !/^[0-9a-f]{40}$/.test(input.approvedHead))) ||
-            !Number.isSafeInteger(input.revision) ||
-            input.revision < 1 ||
             !Number.isSafeInteger(input.number) ||
             input.number < 1)) ||
         Object.keys(input).some(
           (k) =>
-            !["connection", "sql"].includes(k) &&
-            !(
-              check &&
-              ["number", "preview", "revision", "approvedHead"].includes(k)
-            ),
+            !["connection", "sql", "revision"].includes(k) &&
+            !(check && ["number", "preview", "approvedHead"].includes(k)),
         ))
   )
     return deny(400);
@@ -266,6 +270,7 @@ export async function job(request, env, query, attribute) {
     preview,
     importing,
     check: check ? input : undefined,
+    mainRevision: check ? undefined : input.revision,
   });
   if (!proof) return deny();
   const [, receipt] = await db.batch([
@@ -299,7 +304,8 @@ export async function job(request, env, query, attribute) {
   return query(
     env,
     rule.owner,
-    check ? input.revision : rule.revision,
+    // The query engine checks this exact revision at image read and admission.
+    input.revision ?? rule.revision,
     { sql: input.sql, branch: "main", save: false },
     {
       repository: rule.repository,

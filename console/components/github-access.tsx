@@ -160,6 +160,7 @@ export function GithubAccess({
                       "' --body='" +
                       c.id +
                       "'";
+                    const run = `gh workflow run pgarbor-cloud.yml --repo='${c.repository}' --ref main -f connection='${c.id}' -f revision=${revision}`;
                     return (
                       <section
                         key={c.id}
@@ -204,6 +205,33 @@ export function GithubAccess({
                           />
                         </label>
                         <WorkflowSetup access={c} />
+                        {!!c.queries && (
+                          <details className="rounded-lg bg-muted p-2">
+                            <summary className="cursor-pointer font-medium">
+                              Check main at revision {revision}
+                            </summary>
+                            <p className="my-2">
+                              Install the current SQL workflow first. This
+                              checks the saved project on main and discards
+                              writes. If a new save arrives before the run
+                              starts, refresh Projects and review the new
+                              revision.
+                            </p>
+                            <code className="block break-all text-xs">
+                              {run}
+                            </code>
+                            <Button
+                              type="button"
+                              className="mt-2"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void copy(run, run)}
+                            >
+                              <Copy />
+                              {copied === run ? "Copied" : "Copy SQL check"}
+                            </Button>
+                          </details>
+                        )}
                         {!!c.previews && (
                           <details className="rounded-lg bg-muted p-2">
                             <summary className="cursor-pointer font-medium">
