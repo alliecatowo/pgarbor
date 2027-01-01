@@ -106,6 +106,10 @@ Run the [verified acquisition and break-even check](../console/free/README.md#ch
 
 Both direct margin targets pass in this example. The stress case still fails to fund overhead. At 400 paid accounts it falls short even with zero acquisition spend. Before expanding, measure whether support and idle capacity can come down. Model the next capacity step separately before treating 494 paid accounts as attainable. The base case allows $42.26 for simple three-month payback and $63.59 per replacement for cost coverage. Use the tighter budget and test again with actual renewals. These are synthetic sensitivity checks.
 
+### Validate demand before counting conversions
+
+Review [active pricing preferences](../console/free/README.md#paid-pilot-interest) by workflow and proposed term price. Each personal account can keep one revocable choice. The count can overrepresent a team with several accounts. Use it to choose which workflow and price to test in a consented pilot. Keep historical price groups separate. Never substitute this signal for unique design partners, observed repeat use, interviews or a paid conversion. The form grants no marketing consent.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.

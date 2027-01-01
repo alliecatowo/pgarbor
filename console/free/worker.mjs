@@ -22,6 +22,7 @@ import { previewRemoval } from "./preview-removal.mjs";
 import { backupPreview, previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { savedQueries } from "./saved-queries.mjs";
+import { pilotInterest } from "./pilot-interest.mjs";
 import { protection } from "./protection.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
@@ -321,6 +322,7 @@ async function handle(request, env, attribute, ctx) {
   if (path === "/branch-protection")
     return protection(request, env, auth, session);
   if (path === "/saved-queries") return savedQueries(request, env.DB, owner);
+  if (path === "/pilot-interest") return pilotInterest(request, env.DB, owner);
   if (path === "/integrations")
     return integrations(request, env, auth, session);
   if (path === "/security/access" && request.method === "GET")

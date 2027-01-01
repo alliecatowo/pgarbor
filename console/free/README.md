@@ -4,6 +4,14 @@
 
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
+## Paid pilot interest
+
+Apply migration 0037 to pgarbor-free before deploying the gateway and then Next.js. On the production [pricing page](https://pgarbor.vercel.app/pricing/#pilot), **Manage pilot interest** checks the personal session. The estimator stays separate. Nothing is saved until the signed-in user submits a plan, term and workflow. The gateway checks the displayed amount against the same proposed catalog and stores the selected term price in USD cents. Workplace profiles are excluded.
+
+The session owner and a random revision guard each change. A stale tab must reload before updating or withdrawing. Withdrawal removes the current row. Account deletion cascades. Project deletion leaves the account preference in place. No provider-side customer, checkout, notification or entitlement is created. A preference is not consent to contact anyone.
+
+Run `mise run pilot-interest` to read aggregate counts from the remote D1 database. The output groups current responses by plan, term, cents and workflow. Keep small cohorts private. A former catalog price stays in its own group until the owner changes the selection. Do not sum repeated reports as new responses. Run `mise exec -- node console/scripts/pilot-interest-check.mjs` for the isolated owner, version, deletion and catalog checks.
+
 ## Preview workload identity
 
 Apply migration 0030 before deploying the gateway and console. Each live preview can reserve one audience before the deployment ID exists. A reservation has no access and never enters the SQL key views. The owner confirms the password and deployment ID to create a grant. A trigger consumes the reservation on successful insertion. Removing a preview cascades to any unused reservation. See [Connect Vercel](../../site/content/docs/platform.md#connect-vercel-without-a-stored-token).

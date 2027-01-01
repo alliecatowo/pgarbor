@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Count active pricing preferences on the hosted pilot without listing accounts"
+set -euo pipefail
+cd console/free
+exec wrangler d1 execute pgarbor-free --remote --json --command \
+  'SELECT plan, term, cents, workflow, count(*) AS responses
+   FROM pilot_interest GROUP BY plan, term, cents, workflow
+   ORDER BY plan, term, cents, workflow'

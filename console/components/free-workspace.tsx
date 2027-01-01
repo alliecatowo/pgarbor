@@ -950,6 +950,14 @@ export default function FreeWorkspace() {
               disabled={busy}
             />
 
+            {!user.workplace && (
+              <Link
+                href="/pricing/#pilot"
+                className="px-2.5 py-2 text-sm text-muted-foreground hover:underline"
+              >
+                Paid pilot interest
+              </Link>
+            )}
             <a
               className="flex items-center gap-2 px-2.5 py-2 text-sm text-muted-foreground hover:underline"
               href="/docs/platform/"
