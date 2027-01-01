@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import json
 import os
 import sqlite3
 import subprocess
@@ -54,6 +55,44 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if ok else 1, result.stdout + result.stderr)
                 return result.stdout
 
+            catalog = json.loads(invoke("orders", "binary", "--list-columns", ok=True))
+            self.assertTrue(catalog[0]["columns"][0]["key"])
+            self.assertIsNone(catalog[1]["columns"][0]["type"])
+            reduced = Path(root) / "selected.pga"
+            for args in [
+                ["orders", "empty", "--columns", "orders=id"],
+                ["orders", "--columns", "orders=id", "--columns", "orders=label"],
+                ["orders", "--columns", "orders=ID"],
+                ["orders", "--columns", "orders=id,id"],
+                ["orders", "--columns", "orders=id,unknown"],
+                ["orders", "--columns", "orders=id;"],
+                ["orders", "--columns", "orders=label"],
+                ["composite", "--columns", "composite=a"],
+                ["orders", "--list-columns"],
+            ]:
+                invoke(*args, "--output", reduced)
+                self.assertFalse(reduced.exists())
+            report = invoke("orders", "--columns", "orders=id", "--output", reduced, ok=True)
+            self.assertNotIn("label", report)
+            self.assertNotIn(b"O'Brien", reduced.read_bytes())
+            self.assertEqual(
+                json.loads(
+                    import_snapshot.run("exec", reduced, "--format", "json", "-c", "SELECT * FROM orders WHERE id=1")
+                ),
+                [{"id": 1}],
+            )
+            with sqlite3.connect(source) as reader:
+                reader.set_authorizer(
+                    lambda op, t, c, *rest: (
+                        sqlite3.SQLITE_DENY
+                        if op == sqlite3.SQLITE_READ and (t, c) == ("orders", "label")
+                        else sqlite3.SQLITE_OK
+                    )
+                )
+                fields, records = import_snapshot.sqlite_table(reader, "orders", {"id"})
+                self.assertEqual(len(list(records)), 4)
+                self.assertEqual(len(fields), 1)
+            reader.close()
             self.assertIn("Inspection only", invoke("orders", ok=True))
             for table in ("summary", "bad", "binary", "nul", "big", "missing", "no_such", "x;"):
                 invoke("orders", table, "--output", output)

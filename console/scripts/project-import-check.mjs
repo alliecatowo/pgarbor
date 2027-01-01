@@ -31,7 +31,7 @@ function fixture(value) {
       "-c",
       `import sqlite3,sys
 db=sqlite3.connect(sys.argv[1])
-db.executescript("CREATE TABLE orders(id integer primary key,units int); INSERT INTO orders VALUES (1,${value});")
+db.executescript("CREATE TABLE orders(id integer primary key,units int,private_note text); INSERT INTO orders VALUES (1,${value},'omit-this-field');")
 db.close()`,
       source,
     ]);
@@ -43,6 +43,8 @@ db.close()`,
         "sqlite",
         source,
         "orders",
+        "--columns",
+        "orders=id,units",
         "--output",
         output,
       ],
@@ -55,7 +57,10 @@ db.close()`,
         },
       },
     );
-    return readFileSync(output);
+    const image = readFileSync(output);
+    expect(image.includes("omit-this-field")).toBe(false);
+    expect(image.includes("private_note")).toBe(false);
+    return image;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -40,8 +40,12 @@ INSERT INTO demo.large SELECT generate_series(1,1001);
 CREATE TABLE demo.wide (val text);
 INSERT INTO demo.wide SELECT repeat('x',1048577);
 CREATE VIEW demo.summary AS SELECT * FROM demo.orders;
+CREATE TABLE demo.restricted (id int PRIMARY KEY, secret text, visible text);
+INSERT INTO demo.restricted VALUES (1, 'never-copy-this-value', 'public-value');
 GRANT USAGE ON SCHEMA demo TO reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA demo TO reader;
+REVOKE SELECT ON demo.restricted FROM reader;
+GRANT SELECT(id, visible) ON demo.restricted TO reader;
 SQL
 snapshot() {
   bash .mise/tasks/import-postgres sample --schema demo "$@"
@@ -51,6 +55,11 @@ grep -q "Inspection only" "$root/report"
 snapshot customers orders empty --output "$root/copy.pga" >>"$root/report"
 grep "Verified 3 tables and 5 rows" "$root/report"
 if grep -q "test-secret" "$root/report"; then exit 1; fi
+snapshot restricted --list-columns >"$root/catalog"
+grep -q '"name": "secret"' "$root/catalog"
+snapshot restricted --columns restricted=id,visible --output "$root/selected.pga"
+if grep -aFq 'never-copy-this-value' "$root/selected.pga"; then exit 1; fi
+if snapshot restricted --output "$root/invalid.pga"; then exit 1; fi
 for table in hidden derived unsupported parent child large wide summary missing 'x;'; do
   if snapshot customers "$table" --output "$root/invalid.pga"; then exit 1; fi
   test ! -e "$root/invalid.pga"
@@ -67,12 +76,12 @@ sys.path.insert(0, str(Path("console/scripts").resolve()))
 import import_snapshot as importer
 
 read = importer.postgres_table
-def concurrent_change(db, schema, table):
+def concurrent_change(db, schema, table, selected):
     if table == "orders":
         assert db.execute("SHOW transaction_read_only").fetchone() == ("on",)
         with psycopg.connect(host=sys.argv[1], user="postgres", dbname="postgres") as writer:
             writer.execute("INSERT INTO demo.orders VALUES (2, 1, 'after')")
-    return read(db, schema, table)
+    return read(db, schema, table, selected)
 
 with patch.object(importer, "postgres_table", concurrent_change):
     during = importer.postgres("sample", "demo", ["customers", "orders"])

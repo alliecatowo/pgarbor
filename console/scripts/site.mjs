@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkPicker } from "./column-picker-check.mjs";
 import { checkBenchmark } from "./benchmark-check.mjs";
 import { checkHub } from "./hub-check.mjs";
 import { checkMigrationLab } from "./migration-lab.mjs";
@@ -295,6 +296,8 @@ try {
       await expect(
         page.locator(".snippet pre code[class^=language-]"),
       ).toHaveCount(snippets.length);
+      if (path === "/docs/sqlite/" || path === "/docs/postgres/")
+        await checkPicker(page, layout);
       if (path === "/docs/platform/") {
         await page
           .locator("#connect-monitoring")
