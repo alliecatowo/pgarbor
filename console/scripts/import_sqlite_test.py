@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import import_sqlite
+import import_snapshot
 
 
 class ImportTest(unittest.TestCase):
@@ -45,7 +45,7 @@ class ImportTest(unittest.TestCase):
 
             def invoke(*args, ok=False):
                 result = subprocess.run(
-                    [sys.executable, "-I", import_sqlite.__file__, source, *args],
+                    [sys.executable, "-I", import_snapshot.__file__, "sqlite", source, *args],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -59,11 +59,11 @@ class ImportTest(unittest.TestCase):
                 invoke("orders", table, "--output", output)
                 self.assertFalse(output.exists())
             with (
-                patch.object(import_sqlite, "run", side_effect=[None, None, b"[]"]),
+                patch.object(import_snapshot, "run", side_effect=[None, None, b"[]"]),
                 patch.object(Path, "chmod"),
                 self.assertRaisesRegex(ValueError, "Verification failed"),
             ):
-                import_sqlite.copy(source, ["orders"], output)
+                import_snapshot.copy(source, ["orders"], output)
             self.assertFalse(output.exists())
             self.assertIn(
                 "1006 rows", invoke("orders", "duplicates", "empty", "composite", "--output", output, ok=True)

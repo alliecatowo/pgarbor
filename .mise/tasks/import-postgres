@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Inspect or verify a local snapshot from a PostgreSQL service"
+set -euo pipefail
+exec uv run --no-project --with 'psycopg[binary]==3.3.6' python -I console/scripts/import_snapshot.py postgres "$@"
