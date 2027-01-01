@@ -51,6 +51,11 @@ export default function Privacy() {
               review link through sign-in. Shared playground links include
               readable SQL in the URL fragment. Only share synthetic examples.
             </p>
+            <p>
+              <Link href="/docs/platform/#export-account-records">
+                Export encrypted account records →
+              </Link>
+            </p>
             <Link href="/docs/platform/#review-security-history">
               Review recent security events →
             </Link>
