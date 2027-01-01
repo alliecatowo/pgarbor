@@ -78,7 +78,13 @@ export async function teams(
     return empty(415);
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return empty(400);
-  const { action, name, target, code, revision, password } = body;
+  const { name, target, code, revision, password, minutes } = body;
+  // Separate verbs keep an older gateway from silently issuing a 24-hour grant.
+  const timed = body.action === "share-timed" || body.action === "edit-timed";
+  if (timed ? ![15, 60, 240, 1440].includes(minutes) : minutes !== undefined)
+    return empty(400);
+  const lifetime = timed ? minutes * 60 : 86400;
+  const action = timed ? body.action.slice(0, -6) : body.action;
   if (
     workplace &&
     !["code", "accept", "remove", "download", "decision"].includes(action)
@@ -304,8 +310,8 @@ export async function teams(
     if (action === "edit")
       return change(
         sql(
-          `INSERT INTO cloud_editor(id,member,owner,recipient)
-        SELECT ?,m.id,o.owner,m.recipient ${joins}
+          `INSERT INTO cloud_editor(id,member,owner,recipient,expires)
+        SELECT ?,m.id,o.owner,m.recipient,unixepoch()+? ${joins}
         JOIN workspace w ON w.owner=o.owner
         WHERE o.owner=? AND m.id=? AND m.accepted=1 AND w.revision=?
           AND NOT EXISTS (SELECT 1 FROM team_member other JOIN cloud_team g ON g.id=other.team
@@ -313,6 +319,7 @@ export async function teams(
         ON CONFLICT(owner,recipient) DO UPDATE SET id=excluded.id,member=excluded.member,expires=excluded.expires
         WHERE cloud_editor.expires<=unixepoch()`,
           uuid(),
+          lifetime,
           actor,
           target,
           revision,
@@ -320,10 +327,11 @@ export async function teams(
       );
     return change(
       sql(
-        `UPDATE team_member SET revision=?,expires=unixepoch()+86400 WHERE id=? AND accepted=1 AND ${managed}
+        `UPDATE team_member SET revision=?,expires=unixepoch()+? WHERE id=? AND accepted=1 AND ${managed}
      AND EXISTS(SELECT 1 FROM workspace WHERE owner=? AND revision=?)
      AND NOT EXISTS(SELECT 1 FROM active_editor e WHERE e.owner=? AND e.recipient=team_member.recipient)`,
         revision,
+        lifetime,
         target,
         actor,
         actor,

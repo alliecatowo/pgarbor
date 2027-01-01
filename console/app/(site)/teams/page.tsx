@@ -60,8 +60,9 @@ export default function Teams() {
                     <strong>Take an independent copy</strong>
                     <p>
                       A shared save includes every branch, snapshot and
-                      historical page. Access lasts up to 24 hours. Downloaded
-                      copies stay with the recipient after you revoke access.
+                      historical page. Choose 15 minutes, 1 hour, 4 hours or 24
+                      hours. Downloaded copies stay with the recipient after you
+                      revoke access.
                     </p>
                     <Link href="/docs/platform/#share-a-save-with-a-teammate">
                       Share a save →
@@ -76,9 +77,9 @@ export default function Teams() {
                     <strong>Write to your project</strong>
                     <p>
                       Editors can read all branches and snapshots and save to
-                      unprotected branches for up to 24 hours. Branch and
-                      snapshot actions save immediately. Only the owner manages
-                      grants.
+                      unprotected branches for 15 minutes to 24 hours. Branch
+                      and snapshot actions save immediately. Only the owner
+                      manages grants.
                     </p>
                     <Link href="/docs/platform/#edit-a-shared-project-in-cloud-sql">
                       Grant editor access →

@@ -153,8 +153,47 @@ console.log(
   "Reviewer admission, feedback ownership, quota, in-flight revocation, revision pinning and expiry passed",
 );
 
+// The deadline is computed by SQLite. Compare both sides of the grant
+// against the same clock without waiting for a real grant to expire.
+const now = () => db.prepare("SELECT unixepoch() t").get().t;
+for (const kind of ["share", "edit"]) {
+  const action = kind + "-timed";
+  const field = kind === "share" ? "expires" : "editorExpires";
+  const deadline = async (actor) => (await list(actor)).members[0][field];
+  await check(400, "alice", kind, { ...grant, minutes: 15 });
+  for (const minutes of [undefined, null, "15", true, 0, -1, 1.5, 16, 1441]) {
+    await check(400, "alice", action, { ...grant, minutes });
+  }
+  await check(403, "alice", action, { ...grant, minutes: 15, password: "bad" });
+  await check(409, "bob", action, { ...grant, minutes: 15 });
+  await check(409, "alice", action, { ...grant, minutes: 15, revision: 2 });
+  assert.equal(await deadline("bob"), null);
+  for (const minutes of [15, 60, 240, 1440]) {
+    const before = now();
+    await check(204, "alice", action, { ...grant, minutes });
+    const expires = await deadline("bob");
+    assert.equal(expires, await deadline("alice"));
+    assert.ok(
+      expires >= before + minutes * 60 && expires <= now() + minutes * 60,
+    );
+    if (kind === "share") {
+      await check(200, "bob", "download", grant);
+      db.exec("UPDATE team_member SET expires=unixepoch()");
+      await check(404, "bob", "download", grant);
+      await check(409, "bob", "copy", grant);
+    } else {
+      db.exec("UPDATE cloud_editor SET expires=unixepoch()");
+    }
+    assert.equal(await deadline("bob"), null);
+  }
+}
+console.log(
+  "Timed shares and editors, owner and recipient deadlines, authorization and expiry passed",
+);
 await check(403, "alice", "share", { ...grant, password: "bad" });
+const legacy = now();
 await check(204, "alice", "share", grant);
+assert.ok((await list("bob")).members[0].expires >= legacy + 86400);
 await check(404, "eve", "download", grant);
 await check(409, "eve", "copy", grant);
 await check(409, "eve", "remove", grant);
@@ -207,7 +246,7 @@ const query = (id, actor = "bob", head = 2) =>
 assert.equal((await query(old, "eve")).status, 409);
 running = async () => {
   await check(204, "alice", "end-edit", { target: old });
-  await check(204, "alice", "edit", grant);
+  await check(204, "alice", "edit-timed", { ...grant, minutes: 15 });
 };
 assert.equal((await query(old)).status, 403);
 assert.equal((await query(old)).status, 409);
@@ -257,7 +296,22 @@ assert.equal((await query(editor, "bob", 4)).status, 429);
 db.exec("UPDATE cloud_editor SET expires=unixepoch()");
 assert.equal(await currentEditor(), null);
 assert.equal((await query(editor, "bob", 4)).status, 409);
+// A grant can expire while compute is running. No result or save may escape.
+db.exec("UPDATE query_budget SET used=0 WHERE owner='bob'");
+await check(204, "alice", "edit-timed", { ...grant, revision: 4, minutes: 15 });
+const brief = await currentEditor();
+running = () => db.exec("UPDATE cloud_editor SET expires=unixepoch()");
+assert.equal((await query(brief, "bob", 4)).status, 403);
+assert.equal(
+  db.prepare("SELECT revision FROM workspace WHERE owner='alice'").get()
+    .revision,
+  4,
+);
+assert.equal((await list("alice")).checkpoint, null);
+running = () => {};
 await check(204, "alice", "edit", { ...grant, revision: 4 });
+assert.ok((await list("bob")).members[0].editorExpires >= legacy + 86400);
+assert.notEqual(await currentEditor(), brief);
 assert.notEqual(await currentEditor(), editor);
 console.log(
   "Concurrent revoke and regrant, stale write, checkpoint ownership, allowance and expiry passed",

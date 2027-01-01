@@ -56,7 +56,15 @@ export type Directory = {
   teams: Group[];
   members: Member[];
 };
+const windows = [
+  [15, "15 minutes"],
+  [60, "1 hour"],
+  [240, "4 hours"],
+  [1440, "24 hours"],
+] as const;
+
 type Action = {
+  minutes?: number;
   action: string;
   checkpoint?: number;
   rule?: string;
@@ -657,28 +665,40 @@ export function CloudTeams({
                                     Share {project.name}
                                   </summary>
                                   <p className="my-2">
-                                    A review shares a copy of every branch and
-                                    historical page until the next save or 24
-                                    hours. Editors can read and change all
-                                    branches, including future saves, for 24
-                                    hours. Both can keep data. Use disposable
-                                    data only.
+                                    A shared save includes every branch and
+                                    historical page. The next save ends download
+                                    access. Editors can read future saves and
+                                    edit unprotected branches until the
+                                    deadline. Both can keep copies. Use
+                                    disposable data only.
                                   </p>
                                   <form
                                     className="flex gap-2 flex-wrap"
                                     onSubmit={(event) => {
                                       event.preventDefault();
-                                      const password = String(
-                                        new FormData(event.currentTarget).get(
-                                          "password",
-                                        ),
+                                      const data = new FormData(
+                                        event.currentTarget,
                                       );
+                                      const password = String(
+                                        data.get("password"),
+                                      );
+                                      const duration = windows.find(
+                                        ([minutes]) =>
+                                          minutes ===
+                                          Number(data.get("minutes")),
+                                      );
+                                      if (!duration) return;
                                       const editing =
                                         (
                                           event.nativeEvent as SubmitEvent
                                         ).submitter?.getAttribute("value") ===
                                         "edit";
-                                      event.currentTarget.reset();
+                                      const field =
+                                        event.currentTarget.elements.namedItem(
+                                          "password",
+                                        );
+                                      if (field instanceof HTMLInputElement)
+                                        field.value = "";
                                       if (
                                         editing &&
                                         !confirm(
@@ -686,18 +706,37 @@ export function CloudTeams({
                                             m.recipient +
                                             " edit unprotected branches of " +
                                             project.name +
-                                            " and read future saves for 24 hours?",
+                                            " and read future saves for " +
+                                            duration[1] +
+                                            "?",
                                         )
                                       )
                                         return;
                                       void sync({
-                                        action: editing ? "edit" : "share",
+                                        action: editing
+                                          ? "edit-timed"
+                                          : "share-timed",
+                                        minutes: duration[0],
                                         target: m.id,
                                         revision: project.revision,
                                         password,
                                       });
                                     }}
                                   >
+                                    <label className="grid w-full gap-1 text-sm">
+                                      Access duration
+                                      <select
+                                        name="minutes"
+                                        className="rounded-md border bg-background p-2"
+                                        defaultValue="60"
+                                      >
+                                        {windows.map(([minutes, label]) => (
+                                          <option key={minutes} value={minutes}>
+                                            {label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
                                     <Input
                                       className="min-w-32 flex-1"
                                       type="password"

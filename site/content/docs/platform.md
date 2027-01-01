@@ -157,10 +157,12 @@ Use **Projects → Organizations & teams** in the [free console](/console) to re
 2. **Reviewer** — Open **Join & review** and generate an invitation code. Send it privately to the owner. The code reveals your username when used. It works once for 15 minutes. A new code replaces the old one.
 3. **Owner** — Paste the code into the team and choose **Invite**.
 4. **Reviewer** — Refresh teams, verify the owner and team, then accept. Membership alone gives no access to files.
-5. **Owner** — Refresh teams and choose **Share** under the intended member. Confirm your password. The file includes **all branches, snapshots and historical pages**. Only share disposable data.
+5. **Owner** — Refresh teams and choose **Share** under the intended member. Choose **Access duration** (15 minutes, 1 hour, 4 hours or 24 hours), enter your password and select **Share this save**. The console starts at 1 hour. The file includes **all branches, snapshots and historical pages**. Only share disposable data.
 6. **Reviewer** — Refresh teams and download the save or choose **Copy to my project** if your project slot is empty. Open Cloud SQL to test a change on your independent copy. Only open files from people you trust.
 
-The grant ends after 24 hours, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
+The grant ends at the selected deadline, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
+
+**Check the deadline.** The timer starts when the server grants access. Both people can refresh teams to see the expiry in their own time zone. To change the deadline, stop sharing or revoke editing and issue a new grant. Other memberships, separate grants and preview reviews keep their own access rules. The 15-minute invitation code only controls joining a team.
 
 ### Remove someone from an organization
 
@@ -190,10 +192,10 @@ To allow saves again, choose **Remove protection** and confirm your password. Ch
 
 For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read all branches and snapshots and save to unprotected branches, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
 
-1. The owner opens **Organizations & teams → Manage**. Under the teammate, choose **Share**, enter your password, select **Grant editor access** and confirm. Stop any existing review for that person first, even if it belongs to another team.
+1. The owner opens **Organizations & teams → Manage**. Under the teammate, choose **Share** and set **Access duration** to 15 minutes, 1 hour, 4 hours or 24 hours. Enter your password, select **Grant editor access** and confirm the duration. Stop any existing review for that person first, even if it belongs to another team.
 2. The editor opens **Join & review**, refreshes teams and selects **Open shared Cloud SQL**. Check the owner label, then create a branch before testing changes. An editor can work without a personal project.
 3. **Run** discards changes. **Run & save** writes directly to the owner’s file. Branch and snapshot actions also save immediately. Each request counts against the editor’s own daily allowance. When another save wins, copy your SQL and reopen the project before retrying.
-4. The owner can choose **Revoke editing** at any time. Removing the member or deleting the team also ends access. Grants expire after 24 hours. An old tab cannot resume editing after a new grant.
+4. The owner can choose **Revoke editing** at any time. Removing the member or deleting the team also ends access. Grants expire at the selected deadline. An old tab cannot resume editing after a new grant.
 
 **Recover from shared changes.** The first editor write that changes the file protects its previous contents separately from the two most recent saves. Later edits, revocation, expiry and ordinary history restores leave this checkpoint in place. Reload Projects and open **Organizations & teams → Manage**. **Restore and revoke** restores all branches to the checkpoint and ends every editor grant. This also undoes your own later changes. Download your current file first if you want both versions. **Keep changes** discards the checkpoint and leaves permissions unchanged. The next editor write that changes the file protects a new copy. Deleting the cloud project also deletes the checkpoint.
 
