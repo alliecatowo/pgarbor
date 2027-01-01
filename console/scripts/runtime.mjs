@@ -33,7 +33,7 @@ function publishCopy(source, destination) {
 
 mkdirSync("public/runtime/demo/pkg", { recursive: true });
 publishCopy("../dashboard/console.png", "public/console.png");
-for (const file of ["engine.js", "festival.js"])
+for (const file of ["engine.js", "festival.js", "benchmark.js"])
   publishCopy("runtime/" + file, "public/runtime/" + file);
 for (const f of ["pgarbor_wasm.js", "pgarbor_wasm_bg.wasm"])
   publishCopy("../demo/web/pkg/" + f, "public/runtime/demo/pkg/" + f);

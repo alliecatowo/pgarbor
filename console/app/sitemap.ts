@@ -20,6 +20,7 @@ export default function sitemap() {
     "/changelog/",
     "/roadmap/",
     "/developers/",
+    "/benchmarks/",
     "/developers/python/",
     "/developers/go/",
     "/developers/rust/",

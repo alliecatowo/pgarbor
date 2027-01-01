@@ -61,6 +61,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Developers</b>
           <Link href="/developers/">Developer hub</Link>
+          <Link href="/benchmarks/">Benchmarks</Link>
           <Link href="/docs/">Documentation</Link>
           <Link href="/reference/">API reference</Link>
           <Link href="/docs/cloud-sdks/">Cloud SDKs</Link>
