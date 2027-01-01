@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Verify a closed hosted month and model replacement costs and break-even scale"
+set -euo pipefail
+exec node console/scripts/hosted-economics.mjs "$@"

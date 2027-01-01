@@ -23,7 +23,7 @@ export function amount(value) {
     throw Error("Use unsigned decimal strings");
   return BigInt(value);
 }
-function round(n, d) {
+export function round(n, d) {
   const magnitude = ((n < 0n ? -n : n) * 2n + d) / (2n * d);
   return String(n < 0n ? -magnitude : magnitude);
 }
@@ -141,7 +141,7 @@ function totalCost(input) {
 
 // Annualize each subscription in thousandths of a cent before summing.
 // Monthly terms incur twelve processor fees, annual terms only one.
-function annualTotals(inputs) {
+export function annualTotals(inputs) {
   let gross = 0n,
     processor = 0n,
     costs = 0n;

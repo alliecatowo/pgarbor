@@ -321,6 +321,39 @@ The `sensitivity` section estimates two limits using the proposed prices, proces
 These estimates do not change subscriptions, relax the margin gate or authorize charges.
 
 
+### Check acquisition costs and break-even scale
+
+Use this after [closing a hosted month](#reconcile-a-hosted-month). The operator command replays the statement, daily CSVs, costs and catalog against the private baseline. If any of them drift, it stops before projecting results. It reads local files and has no payment or entitlement operations.
+
+Save a scenario outside the checkout as `scenario.json`. Use unsigned decimal strings for all fields. These synthetic assumptions model 200 copies of the entire measured mix, $5,000 of fixed expense per month, $30 to acquire each replacement, 3% monthly churn on monthly contracts and 24% nonrenewal at the end of an annual contract.
+
+```json
+{
+  "cohort_copies": "200",
+  "monthly_fixed_cents": "500000",
+  "acquisition_cents": "3000",
+  "monthly_churn_bps": "300",
+  "annual_nonrenewal_bps": "2400"
+}
+```
+
+```sh
+month="$HOME/private/january"
+mise run hosted-economics -- "$month/statement.json" "$month/closed.json" "$month/scenario.json"
+mise run hosted-economics -- "$month/statement.json" "$month/closed.json" "$month/scenario.json" gate
+```
+
+Start with one copy for the measured account count. Each additional copy adds the same mix of free and paid accounts, including every direct cost. Keep only overhead outside those allocations in `monthly_fixed_cents`. Avoid counting operations or support twice. Keep the scenario and results alongside the baseline for review. The baseline protects the inputs to the portfolio comparison only. The scenario remains editable.
+
+- **Replacement spending** assumes constant enrollment, immediate replacement and evenly staggered annual renewals. Multiply monthly accounts by monthly churn, add annual accounts times annual nonrenewal divided by 12, then multiply by acquisition cost. Rates run from 0 to 10,000 basis points.
+- **Monthly surplus** subtracts processor fees, allocated costs, replacement spending and fixed expense from recognized catalog revenue. The stress case doubles allocated costs including support. It holds churn, fixed expense and acquisition cost constant. Both cases ignore promotional credits.
+- **Break-even** rounds up to the first whole mix covering fixed expense after replacements, with at least one copy. A null result means the mix has no paid accounts or produces no positive contribution after replacements. More copies of that mix cannot fund overhead.
+- **Acquisition ceilings** are whole cents rounded down. `max_replacement_cac_cents` is the limit per replacement after funding overhead at the selected scale. It is null with zero attrition or when direct contribution cannot cover overhead. `simple_three_month_cac_cents` is three months of blended direct contribution per paid account before overhead and attrition. It is null without positive contribution and paid accounts. This simple screen does not predict individual customer lifetime or retention.
+
+Report mode exits 0 for a verified run even when the economics miss a target. Gate mode exits 1 for any blocker. It requires paid accounts, both existing direct margin targets, cost coverage in both cases, and acquisition cost within the base three-month ceiling. The check uses unrounded values, so a displayed zero can hide a fractional shortfall. Both modes exit 2 for invalid assumptions, unreadable files or failed verification. Run `hosted-portfolio` in verify mode to investigate baseline failures.
+
+The report excludes customer IDs and paths. It discloses the month, assumptions, mix counts and commercial results. Keep it private. Use separate budgets for initial customer acquisition, growth, step changes in capacity, tax and refunds. A passing model does not establish realized profit, authorize charging or prove customer demand.
+
 ### Drill recovery after project deletion
 
 With the local gateway, SQL Worker and site running on localhost (site port 8149), run `mise run cloud-recovery`. The test uses the built browser WASM package, Chrome and mise-managed age 1.4.0. It compares CLI-decrypted bytes with the raw export and checks that a wrong key and a truncated file fail before restoring the encrypted download. Pass `https://pgarbor.vercel.app` explicitly to test the live pilot. Each run creates a temporary account, exports a two-branch database, checks its snapshot count, deletes the project and tests a competing creation before restoring from the download. It queries distinct values on both branches and requests account deletion in cleanup. Verify deletion returned 200. The elapsed time includes negative tests and two Cloud SQL requests. This measures one user-driven recovery exercise. It provides no guarantee of automatic recovery or provider continuity.

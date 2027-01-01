@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { economics } from "./hosted-economics.mjs";
 import { hostedPortfolio } from "./hosted-portfolio.mjs";
 import { costHeadroom, project } from "./shadow.mjs";
 
@@ -84,6 +85,98 @@ export async function checkHostedPortfolio(sample, files) {
     assert.equal(result.monthly_cost_headroom_cents, "186");
     assert.doesNotMatch(JSON.stringify(result), /meter_|private-|\.csv/);
     await assert.rejects(run("close"), { code: "EEXIST" });
+    const assumptions = {
+      cohort_copies: "200",
+      monthly_fixed_cents: "500000",
+      acquisition_cents: "3000",
+      monthly_churn_bps: "300",
+      annual_nonrenewal_bps: "2400",
+    };
+    const model = (patch = {}) =>
+      economics(manifest, closed, { ...assumptions, ...patch }, now);
+    const projection = await model();
+    assert.equal(projection.paid_accounts, "400");
+    assert.equal(projection.free_accounts, "200");
+    assert.equal(projection.monthly_revenue_cents, "723333");
+    assert.equal(projection.monthly_replacement_spend_cents, "30000");
+    assert.equal(projection.base.monthly_surplus_cents, "33593");
+    assert.equal(projection.base.max_replacement_cac_cents, "6359");
+    assert.equal(projection.base.simple_three_month_cac_cents, "4226");
+    assert.equal(projection.double_cost.monthly_surplus_cents, "-93607");
+    assert.equal(projection.double_cost.max_replacement_cac_cents, null);
+    assert.deepEqual(projection.blockers, ["stress_cost_coverage"]);
+    for (const [variant, required] of [
+      ["base", 188],
+      ["double_cost", 247],
+    ]) {
+      assert.deepEqual(projection[variant].break_even, {
+        cohort_copies: String(required),
+        paid_accounts: String(required * 2),
+        free_accounts: String(required),
+      });
+      assert.equal(
+        (await model({ cohort_copies: String(required - 1) }))[variant]
+          .covers_costs,
+        false,
+      );
+      assert.equal(
+        (await model({ cohort_copies: String(required) }))[variant]
+          .covers_costs,
+        true,
+      );
+    }
+    const noChurn = await model({
+      monthly_churn_bps: "0",
+      annual_nonrenewal_bps: "0",
+    });
+    assert.equal(noChurn.base.max_replacement_cac_cents, null);
+    assert.equal(noChurn.monthly_replacement_spend_cents, "0");
+    assert.equal(
+      (await model({ acquisition_cents: "999999" })).base.break_even,
+      null,
+    );
+    const scale = { cohort_copies: "300" };
+    assert.deepEqual((await model(scale)).blockers, []);
+    assert.deepEqual(
+      (await model({ ...scale, acquisition_cents: "4227" })).blockers,
+      ["three_month_payback"],
+    );
+    // A fractional loss rounds to zero for display, but must still block coverage.
+    const tiny = await model({
+      cohort_copies: "1",
+      monthly_fixed_cents: "2818",
+      acquisition_cents: "0",
+    });
+    assert.equal(tiny.base.monthly_surplus_cents, "0");
+    assert.equal(tiny.base.covers_costs, false);
+    for (const bad of [
+      { cohort_copies: "0" },
+      { monthly_churn_bps: "10001" },
+      { annual_nonrenewal_bps: "-1" },
+      { acquisition_cents: 0 },
+      { extra: "private" },
+    ])
+      await assert.rejects(model(bad));
+    const scenarioPath = join(dir, "scenario.json");
+    const gate = () =>
+      spawnSync(
+        process.execPath,
+        [
+          fileURLToPath(new URL("./hosted-economics.mjs", import.meta.url)),
+          manifest,
+          closed,
+          scenarioPath,
+          "gate",
+        ],
+        { encoding: "utf8" },
+      );
+    await save("scenario.json", assumptions);
+    const gated = gate();
+    assert.equal(gated.status, 1, gated.stderr);
+    assert.deepEqual(JSON.parse(gated.stdout), projection);
+    assert.doesNotMatch(gated.stdout, /meter_|example-batch|private-|\.csv/);
+    await save("scenario.json", { ...assumptions, ...scale });
+    assert.equal(gate().status, 0);
     await put({ accounts: [...accounts].reverse() });
     await run("verify");
     await writeFile(
@@ -91,6 +184,10 @@ export async function checkHostedPortfolio(sample, files) {
       files[0].replace("24,1234", "24,1235"),
     );
     await assert.rejects(run("verify"), /Baseline differs/);
+    const stale = gate();
+    assert.equal(stale.status, 2);
+    assert.equal(stale.stdout, "");
+    assert.doesNotMatch(stale.stderr, /meter_|private-|\.csv/);
     await writeFile(join(dir, "a1.csv"), files[0]);
     const automatic = {
       allocation_policy: "usage-v1",
@@ -281,6 +378,14 @@ export async function checkHostedPortfolio(sample, files) {
       cost_cents: sample.cost_cents,
     });
     const free = await run();
+    const freeBaseline = join(dir, "free.json");
+    await hostedPortfolio(manifest, "close", freeBaseline, now);
+    const freeOnly = await economics(manifest, freeBaseline, assumptions, now);
+    assert.equal(freeOnly.base.break_even, null);
+    assert(freeOnly.blockers.includes("no_paid_accounts"));
+    console.log(
+      "Verified monthly and annual attrition, acquisition ceilings, fractional losses, break-even and stale baselines",
+    );
     assert.equal(free.base.margin_bps, null);
     assert.equal(free.monthly_cost_headroom_cents, null);
     assert.equal(free.meets_margin_targets, false);
