@@ -918,10 +918,46 @@ Keep a second copy outside PGArbor with GitHub Actions. Use a private repository
 1. Verify a manual encrypted backup and store the recovery key separately. Use the same public recipient for the schedule. Never add the private key to GitHub.
 2. Protect `main` and restrict the `pgarbor-cloud` environment to main. Use **Fill from GitHub CLI** in the backup form to get the repository details. Paste the output line into **Backup repository**.
 3. Open **Projects → Back up & verify**. Enter the public recipient if needed. Expand **Daily backups with GitHub**, fill in the repository details and confirm your PGArbor password. Choose **Authorize encrypted backups → Install workflows**. Apply the patch on a new branch and review [pgarbor-backup.yml](https://github.com/alliecatowo/pgarbor/blob/main/.github/workflows/pgarbor-backup.yml) before merging to main. Run **Copy setup command** in your terminal. This sets or replaces the repository variable `PGARBOR_BACKUP`. One repository variable serves one project.
-4. In GitHub Actions, run **Archive encrypted PGArbor backup** manually on main. Open the completed run, download the artifact and extract it. Under **Check backup locally**, select the extracted `project.pga.age` and `manifest.json` together. Wait for **File matches manifest** before selecting your key. The manifest records the encrypted file digest, revision and receipt time. Its metadata and file size are visible to anyone with artifact access. A matching digest alone cannot authenticate the sender.
+4. In GitHub Actions, run **Archive encrypted PGArbor backup** manually on main. Open the completed run, download the artifact and extract it. Under **Check backup locally**, select the extracted `project.pga.age` and `manifest.json` together. Wait for **File matches manifest** before selecting your key. The manifest records the backup connection ID, encrypted file digest, revision and receipt time. Its metadata and file size are visible to anyone with artifact access. A matching digest alone cannot authenticate the sender.
 5. Check Actions regularly for failed, delayed or missed runs. The workflow requests [seven days of artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data) and runs daily at 03:37 UTC. GitHub scheduling, storage limits, environment approvals and Actions charges depend on the repository. Open **Refresh backup status**. **Upload confirmed** links to the artifact and shows the encrypted file digest for comparison. A workflow confirmation records the upload at that time. Later deletion, early expiry and restore failures are invisible to PGArbor. Allow 15 minutes between attempts.
 
 **Upgrading an existing schedule.** Replace the workflow file with the current version to enable confirmations. An older workflow can still store an artifact while reporting no confirmation. The confirmation step uses a separate GitHub identity bound to the original run and attempt. [Connect monitoring](#connect-monitoring) for missed upload and expiry alerts. Monitoring tokens disclose backup timing, expiry and health without repository names, file hashes or artifact IDs.
+
+#### Check the latest GitHub backup
+
+A successful upload can still leave an expired artifact or a file you cannot decrypt. Run the download and verification job on a trusted computer that holds your recovery key. It contacts GitHub, checks the ZIP and passes the encrypted file and manifest to the [offline verifier](#automate-an-offline-backup-check). It creates no plaintext database on disk. Keep a separate recovery copy because the temporary download is deleted after each run.
+
+1. Prepare the checkout and SQL assertions from the offline guide. Install the pinned tools with `mise install gh python`. Give GitHub CLI [Actions read access](https://docs.github.com/en/rest/actions/artifacts) to the backup repository under the same operating system account that runs the job. Keep credentials out of the command line.
+2. Reinstall the current backup workflow if it predates the `connection` field in the manifest. Run it manually once, then open **Daily backups with GitHub → Refresh backup status → Check backups on your machine**.
+3. Try **Last confirmed upload** first. Replace `KEY_FILE` with a quoted local path. The command checks that run against the separately confirmed revision and encrypted file digest. Use all three flags together. The workflow might still be finishing when the confirmation arrives.
+4. After a successful scheduled run, use **Latest scheduled run** for recurring verification. It selects the newest scheduled run on `main`, even if a newer manual run exists. It requires a successful conclusion and the matching attempt, GitHub artifact digest and backup connection ID. A failed, skipped or incomplete schedule produces a failure even if older files are available. Both the run start and manifest receipt must be within 36 hours by default.
+
+```sh
+mise run verify-github-backup -- OWNER/REPO CONNECTION_ID "$HOME/keys/recovery.key" \
+  --checks "$HOME/checks/subscriptions.json"
+```
+
+For a daily check, save the following as a private Bash script outside the repository. Substitute your checkout, repository, connection ID, checks and collector directory. Run it once as the scheduler account. It publishes a complete metrics file by rename even if verification fails. Use a dedicated collector directory with write access limited to that account.
+
+```bash
+#!/usr/bin/env bash
+set -eu
+cd "$HOME/pgarbor"
+metrics="$HOME/metrics/pgarbor-backup.prom"
+tmp=$(mktemp "$metrics.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+status=0
+mise run verify-github-backup -- OWNER/REPO CONNECTION_ID "$HOME/keys/recovery.key" \
+  --checks "$HOME/checks/subscriptions.json" --prometheus > "$tmp" || status=$?
+test -s "$tmp"
+mv "$tmp" "$metrics"
+exit "$status"
+```
+
+For example, on a UTC host with cron, use `15 7 * * * /bin/bash "$HOME/bin/check-pgarbor.sh"` and make sure `mise` is on the scheduler’s PATH. This gives the 03:37 UTC backup time to finish. Set an outer timeout of at least three minutes. Alert on nonzero exit, absent or stale metrics and a failed verification. The scheduler and collector must stay online.
+
+**Diagnose a failure.** Check repository access and the latest workflow result for `github-run`. For `github-artifact`, inspect retention, digest and run attempt. For `archive`, verify the connection ID and workflow version. Older artifacts without the ID can still be [checked offline](#automate-an-offline-backup-check). Reconnecting a backup changes its ID, so update the recurring command. The scheduled check trusts your repository and workflow. It cannot detect a compromised producer or establish the origin of an unsigned manifest.
+
 
 Access expires after 30 days. Revoke and authorize again to renew or rotate the recipient, then update the variable. Revoking or deleting the project stops future exports. Remove the variable to stop scheduled attempts. Previously delivered files remain in GitHub until deleted or expired. Retain older keys while their backups exist.
 

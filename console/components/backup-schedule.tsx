@@ -160,6 +160,47 @@ export function BackupSchedule({
                 )}
               </>
             )}
+            {/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i.test(schedule.repository) &&
+              /^[a-f0-9-]{36}$/.test(schedule.id) && (
+                <details className="min-w-0">
+                  <summary className="cursor-pointer">
+                    Check backups on your machine
+                  </summary>
+                  <p className="my-2">
+                    Use the current workflow and a trusted checkout. Replace
+                    KEY_FILE with your local recovery key path. GitHub CLI needs
+                    read access to Actions.
+                  </p>
+                  <strong>Latest scheduled run</strong>
+                  <code className="block select-all break-all rounded-md bg-muted p-2 text-xs">
+                    mise run verify-github-backup -- {schedule.repository}{" "}
+                    {schedule.id} KEY_FILE
+                  </code>
+                  {schedule.confirmed_run &&
+                    /^[1-9]\d*$/.test(schedule.confirmed_run) &&
+                    schedule.confirmed_digest &&
+                    /^[a-f0-9]{64}$/.test(schedule.confirmed_digest) &&
+                    Number.isSafeInteger(schedule.confirmed_revision) && (
+                      <>
+                        <strong>Last confirmed upload</strong>
+                        <code className="block select-all break-all rounded-md bg-muted p-2 text-xs">
+                          mise run verify-github-backup -- {schedule.repository}{" "}
+                          {schedule.id} KEY_FILE --run {schedule.confirmed_run}{" "}
+                          --revision {schedule.confirmed_revision} --sha256{" "}
+                          {schedule.confirmed_digest}
+                        </code>
+                      </>
+                    )}
+                  <a
+                    href="/docs/platform/#check-the-latest-github-backup"
+                    className="underline"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Schedule verification and alerts ↗
+                  </a>
+                </details>
+              )}
             <details>
               <summary>Saved public recipient</summary>
               <code className="break-all text-xs">{schedule.recipient}</code>
