@@ -109,6 +109,8 @@ try {
   );
   // Exercise real Next routing and gateway isolation in the CI browser.
   for (const [script, ...args] of [
+    ["pilot-interest-check.mjs"],
+    ["pilot-browser.mjs"],
     ["project-import-check.mjs"],
     ["cloud-sql-check.mjs"],
     ["free-check.mjs"],

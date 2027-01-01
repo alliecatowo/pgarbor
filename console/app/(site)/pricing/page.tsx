@@ -1,3 +1,4 @@
+import Pilot from "./pilot";
 import { headers } from "next/headers";
 import { freeOrigin } from "@/lib/free";
 import Plans from "@/components/plans";
@@ -54,6 +55,16 @@ export default async function Pricing() {
           </section>
         )}
         <Plans />
+        {free ? (
+          <Pilot />
+        ) : (
+          <section id="pilot" className="local">
+            <b>Interested in a paid pilot?</b>
+            <a href="https://pgarbor.vercel.app/pricing/#pilot">
+              Manage interest on the hosted site →
+            </a>
+          </section>
+        )}
         <section className="local">
           <div>
             <b>Planning a wider rollout?</b>

@@ -98,6 +98,10 @@ export default function DataFlow() {
             <p>
               <strong>Account records.</strong> Usage and the last 200 security
               events belong to your account. They survive deleting the project.
+              Optional <Link href="/pricing/#pilot">pilot interest</Link> also
+              stays with the personal account. We keep one plan, price, term,
+              workflow and update time in D1 to assess demand. Withdraw on
+              Pricing or delete the account to remove the active record.
               Provider logs and backups can outlast account deletion. The free
               preview is for synthetic development data.
             </p>
