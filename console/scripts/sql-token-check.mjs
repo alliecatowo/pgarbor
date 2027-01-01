@@ -227,7 +227,56 @@ await manage("DELETE", { id: scoped.id });
 console.log(
   "Branch restrictions, older gateway exclusion, quota, case sensitivity and mid-query policy checks passed",
 );
+const limited = (daily_limit) => ({
+  password: "test",
+  access: { branch: "main", writable: true, daily_limit },
+});
+for (const bad of [0, 121, -1, 0.1, null, "2", true])
+  assert.equal((await manage("POST", limited(bad))).status, 400);
+assert.equal(
+  (await manage("POST", { password: "test", writable: true, daily_limit: 2 }))
+    .status,
+  400,
+);
 const third = await (await issue(true)).json();
+const cap = await (await manage("POST", limited(2))).json();
+assert.equal(
+  db.prepare("SELECT count(*) n FROM authorized_sql_key WHERE id=?").get(cap.id)
+    .n,
+  0,
+);
+const counters = async () =>
+  (await (await manage("GET")).json()).keys.find((k) => k.id === cap.id);
+assert.equal((await counters()).daily_limit, 2);
+const events = () =>
+  db
+    .prepare("SELECT count(*) n FROM cloud_activity WHERE client_id=?")
+    .get(cap.id).n;
+const original = used();
+assert.equal((await inspect(cap.token)).status, 200);
+assert.equal((await query(cap.token, { ...read, revision: 2 })).status, 409);
+assert.equal((await counters()).used_today, 0);
+env.COMPUTE.query = async () => ({ error: "invalid" });
+assert.equal((await query(cap.token)).status, 422);
+env.COMPUTE.query = async () => ({ results: [] });
+const race = await Promise.all([query(cap.token), query(cap.token)]);
+assert.deepEqual(race.map((r) => r.status).sort(), [200, 429]);
+assert.equal(used(), original + 2);
+assert.equal(events(), 2);
+assert.equal((await counters()).used_today, 2);
+assert.equal((await query(third.token)).status, 200);
+db.prepare("UPDATE sql_key SET usage_day=date('now','-1 day') WHERE id=?").run(
+  cap.id,
+);
+assert.equal((await counters()).used_today, 0);
+assert.equal((await query(cap.token)).status, 200);
+assert.equal((await counters()).used_today, 1);
+db.exec("UPDATE query_budget SET used=120 WHERE owner='eve'");
+assert.equal((await query(cap.token)).status, 429);
+assert.equal((await counters()).used_today, 1);
+console.log(
+  "Per-grant caps, admission race, independent grants, UTC rollover and shared daily budget passed",
+);
 db.exec("UPDATE query_budget SET used=120 WHERE owner='eve'");
 assert.equal((await query(third.token)).status, 429);
 db.exec("DELETE FROM workspace WHERE owner='eve'");
@@ -263,7 +312,7 @@ const managePreview = (
           "content-type": "application/json",
           "x-revision": String(revision),
         },
-        body: JSON.stringify(data),
+        body: method === "GET" ? undefined : JSON.stringify(data),
       },
     ),
     env,
@@ -274,6 +323,15 @@ const managePreview = (
 assert.equal((await managePreview("")).status, 400);
 assert.equal((await managePreview(p, "POST", undefined, "bob")).status, 409);
 assert.equal((await managePreview(p, "POST", undefined, "eve", 2)).status, 409);
+const trial = await (await managePreview(p, "POST", limited(1))).json();
+env.COMPUTE.query = async () => ({ results: [] });
+assert.equal((await query(trial.token)).status, 200);
+assert.equal((await query(trial.token)).status, 429);
+assert.equal(
+  (await (await managePreview(p, "GET", null)).json()).keys[0].used_today,
+  1,
+);
+assert.equal((await managePreview(p, "DELETE", { id: trial.id })).status, 204);
 const a = await (await managePreview(p)).json();
 const b = await (await managePreview(sibling)).json();
 assert.equal(

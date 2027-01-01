@@ -4,6 +4,10 @@
 
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
+## Connection limits
+
+Apply D1 migration 0039 before deploying the Worker, then publish the console. The legacy authorization view excludes capped connections so a Worker rollback denies those requests. Restore the metering Worker to resume them. Existing connections continue to share account limits. Replace a grant to change its cap.
+
 ## GitHub run history
 
 Apply migration 0038 to pgarbor-free before publishing the Worker, then publish the console. Activity records the verified run and attempt as decimal strings alongside the database revision at admission. Existing rows stay null. The columns can stay in place on rollback. [Find a GitHub Actions run](../../site/content/docs/platform.md#find-a-github-actions-run) covers links, filters and export visibility.

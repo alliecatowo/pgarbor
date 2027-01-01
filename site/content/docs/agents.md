@@ -9,7 +9,7 @@ Give an agent a disposable database to inspect. The [plugin](https://github.com/
 
 The optional Cloud MCP server runs separately from the local file plugin. Use a trusted checkout and synthetic data. An assistant can read data from the authorized database and send results to its model provider. A branch selector does not redact sensitive rows.
 
-1. In **Projects → Connect an app**, create a static token for one branch with changes discarded. You can also use a private preview connection. Save the token in your secret manager. Under **Verify connection**, copy the full grant ID. A writable token or an all-branch token will be rejected.
+1. In **Projects → Connect an app**, create a static token for one branch with changes discarded. Set a [daily connection limit](/docs/platform/#set-a-daily-connection-limit) to bound the requests an agent can spend. You can also use a private preview connection. Save the token in your secret manager. Under **Verify connection**, copy the full grant ID. A writable token or an all-branch token will be rejected.
 2. In the repository root, use mise to install the locked dependencies and run the offline tests. Then print the configuration for your host. Replace `GRANT_ID` with the ID, never the token.
 
 ```sh

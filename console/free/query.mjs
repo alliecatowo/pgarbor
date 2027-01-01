@@ -130,9 +130,9 @@ export async function cloudQuery(
   const criteria = source.check
     ? "owner=? AND revision=? AND id=? AND connection=? AND name=? AND EXISTS(SELECT 1 FROM enabled_repository g WHERE g.id=live_preview.connection AND g.preview_checks=1)"
     : client && preview
-      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM authorized_sql_key k WHERE k.preview=? AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
+      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM metered_sql_key k WHERE k.preview=? AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
       : client
-        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM authorized_sql_key k WHERE k.preview IS NULL AND k.owner=workspace.owner AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM metered_sql_key k WHERE k.preview IS NULL AND k.owner=workspace.owner AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
         : review
           ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
           : preview
@@ -210,17 +210,27 @@ export async function cloudQuery(
     repository && source.run && source.attempt
       ? [source.run, source.attempt, head]
       : [null, null, null];
+  // Evaluate the grant cap on both statements in the same D1 transaction.
+  // Keep it separate from match: the last allowed request can still save.
+  const grantTable = preview ? "preview_sql_key" : "sql_key";
+  const admission = client
+    ? match +
+      ` AND EXISTS (SELECT 1 FROM ${grantTable} k WHERE k.id=? AND
+      (k.daily_limit IS NULL OR k.usage_day IS NULL OR k.usage_day<? OR (k.usage_day=? AND k.daily_used<k.daily_limit)))`
+    : match;
+  const admissionKeys = client ? [...keys, client, day, day] : keys;
+  const traceId = crypto.randomUUID().replaceAll("-", "");
   const [events, budgets] = await env.DB.batch([
     client && !preview
       ? env.DB.prepare(
           `INSERT INTO cloud_activity(owner,operation,client_id,branch,request_id)
-      SELECT owner,?,?,?,lower(hex(randomblob(16))) FROM workspace WHERE ${match}
+      SELECT owner,?,?,?,lower(hex(randomblob(16))) FROM workspace WHERE ${admission}
       AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=workspace.owner AND (b.day>? OR (b.day=? AND b.used>=120))) RETURNING id,request_id`,
-        ).bind(operation, client, input.branch, ...keys, day, day)
+        ).bind(operation, client, input.branch, ...admissionKeys, day, day)
       : preview
         ? env.DB.prepare(
             `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id,github_run,github_attempt,github_revision,request_id)
-       SELECT owner,?,?,name,?,?,?,repository,?,?,?,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
+       SELECT owner,?,?,name,?,?,?,repository,?,?,?,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${admission}
        AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id,request_id`,
           ).bind(
             operation,
@@ -230,7 +240,7 @@ export async function cloudQuery(
             review || files || client || source.check ? input.branch : null,
             client ?? null,
             ...workflow,
-            ...keys,
+            ...admissionKeys,
             review?.actor ?? owner,
             day,
             day,
@@ -242,7 +252,7 @@ export async function cloudQuery(
       WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=? ${guard}
       AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND (b.day>? OR (b.day=? AND b.used>=120)))
       RETURNING id,request_id`,
-            ).bind(operation, input.branch, ...keys, day, day)
+            ).bind(operation, input.branch, ...admissionKeys, day, day)
           : env.DB.prepare(beginActivity).bind(
               rewind ? "restore" : operation,
               Number(rewind),
@@ -257,29 +267,39 @@ export async function cloudQuery(
     client && !preview
       ? env.DB.prepare(
           `INSERT INTO query_budget(owner,day,used,scope,trace)
-      SELECT owner,?,1,'project',lower(hex(randomblob(16))) FROM workspace WHERE ${match} ${reserveSuffix}`,
-        ).bind(day, ...keys)
+      SELECT owner,?,1,'project',? FROM workspace WHERE ${admission} ${reserveSuffix}`,
+        ).bind(day, traceId, ...admissionKeys)
       : preview
         ? env.DB.prepare(
-            `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
+            `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,? FROM live_preview WHERE ${admission}
        ${reserveSuffix}`,
           ).bind(
             review?.actor ?? owner,
             day,
             review ? "review" : files ? "migration" : "preview",
-            ...keys,
+            traceId,
+            ...admissionKeys,
           )
         : editor
           ? env.DB.prepare(
-              `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,lower(hex(randomblob(16))) FROM workspace WHERE ${match}
+              `INSERT INTO query_budget(owner,day,used,scope,trace) SELECT ?,?,1,?,lower(hex(randomblob(16))) FROM workspace WHERE ${admission}
        ${reserveSuffix}`,
-            ).bind(editor.actor, day, "editor", ...keys)
+            ).bind(editor.actor, day, "editor", ...admissionKeys)
           : env.DB.prepare(reserveQuery).bind(
               day,
               repository ? "github" : "project",
               owner,
               head,
             ),
+    // The fresh trace exists only when this exact request won account quota.
+    ...(client
+      ? [
+          env.DB.prepare(
+            `UPDATE ${grantTable} SET daily_used=CASE WHEN usage_day=? THEN daily_used+1 ELSE 1 END,usage_day=?
+      WHERE id=? AND EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND trace=?) RETURNING id`,
+          ).bind(day, day, client, owner, traceId),
+        ]
+      : []),
   ]);
   const event = events.results[0],
     budget = budgets.results[0];
@@ -369,7 +389,7 @@ export async function cloudQuery(
   if (
     client &&
     !(await env.DB.prepare(
-      "SELECT 1 FROM authorized_sql_key WHERE owner=? AND id=? AND preview IS ? AND (branch_name IS NULL OR branch_name=?)",
+      "SELECT 1 FROM metered_sql_key WHERE owner=? AND id=? AND preview IS ? AND (branch_name IS NULL OR branch_name=?)",
     )
       .bind(owner, client, preview ?? null, input.branch)
       .first())

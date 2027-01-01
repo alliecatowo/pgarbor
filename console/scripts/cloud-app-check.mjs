@@ -15,6 +15,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
       if (writable) {
         await click("Load saved branches");
         await picker.selectOption("review");
+        await page.getByLabel("Daily SQL request limit").fill("20");
         await page.getByLabel(/Allow saves/).check();
       } else await picker.selectOption("*");
       await page.getByLabel("SQL token password").fill(password);
@@ -72,6 +73,9 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await federate(false);
   const read = await issue(false);
   const write = await issue(true);
+  await expect(
+    page.getByText("0 / 20 requests today", { exact: true }),
+  ).toBeVisible();
   const sql = "SELECT id FROM cloud_test";
   const call = (token, body = { sql }, extra = {}) =>
     fetch(url, {
