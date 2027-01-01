@@ -6,6 +6,7 @@ import slugify from "rehype-slug";
 import docs from "@/docs.json";
 import { Frame, repo } from "../../frame";
 import { sqlPath } from "@/lib/sql-link";
+import ColumnPicker from "../column-picker";
 import Navigation from "../navigation";
 import "../guides.css";
 import { Snippet } from "../../interactions";
@@ -70,12 +71,18 @@ export default async function Guide(props: Props) {
                 );
                 const festival = doc.slug === "playground" && snippet?.festival;
                 return (
-                  <Snippet
-                    text={text}
-                    language={snippet?.lang}
-                    highlighted={snippet?.html}
-                    demo={festival ? sqlPath(text) : undefined}
-                  />
+                  <>
+                    <Snippet
+                      text={text}
+                      language={snippet?.lang}
+                      highlighted={snippet?.html}
+                      demo={festival ? sqlPath(text) : undefined}
+                    />
+                    {(doc.slug === "postgres" || doc.slug === "sqlite") &&
+                      text.includes("--list-columns") && (
+                        <ColumnPicker key={doc.slug} />
+                      )}
+                  </>
                 );
               },
               table({ children }) {

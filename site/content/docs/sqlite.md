@@ -41,12 +41,31 @@ Review the definitions before continuing. This creates a development snapshot. K
 - **Keys** preserve explicit primary key column order and explicit non-null requirements. Assign new IDs yourself. Row IDs, auto-numbering, defaults, collations, indexes, unique constraints outside the primary key, foreign keys, checks and triggers do not transfer.
 - **Unsupported input** includes views, virtual tables, generated columns, null primary keys, blobs, floating-point values, embedded NULs and values with a storage class that disagrees with the declared type. Create a separate staging table with explicit types and review conversions in SQLite first.
 
+## Copy only selected columns
+
+Keep private fields out of the file from the start. Run this command to list column names, mapped types and primary keys without reading table rows. Use a fresh filename for the metadata. Table and column names can be sensitive too.
+
+```bash
+mise run import-sqlite -- target/shop.sqlite customers orders --list-columns > columns.json
+```
+
+For example, keep only customer IDs and the order fields needed to total units. The following command inspects the selected rows without writing a database.
+
+```bash
+mise run import-sqlite -- target/shop.sqlite customers orders \
+  --columns customers=id --columns orders=id,customer_id,units
+```
+
+If you use any `--columns` option, include one for every table and keep every primary key column. Names are case-sensitive. The importer selects those columns at the source, in source order. Newly added columns stay out. Unsupported non-key fields can be omitted. The selected values still need review, especially IDs and free text. This does not anonymize data.
+
+To save the reduced copy, append `--output target/reduced.pga` **to the same command with the column options**. The next example lists its columns explicitly. Adjust them to match your schema.
+
 ## Copy and verify
 
 Choose a new path in a trusted local directory. The task reads all selected tables in one transaction. It builds a private temporary database, reopens it with the CLI and compares every row, including duplicate counts, regardless of order. It publishes the file only after verification. The destination filesystem must support hard links.
 
 ```bash
-mise run import-sqlite -- target/shop.sqlite customers orders --output target/shop.pga
+mise run import-sqlite -- target/shop.sqlite customers orders --columns customers=id,name --columns orders=id,customer_id,units --output target/shop.pga
 mise exec -- target/debug/pgarbor exec target/shop.pga -c \
   'SELECT c.name, SUM(o.units) FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.name ORDER BY c.name'
 ```

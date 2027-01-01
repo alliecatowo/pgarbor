@@ -36,7 +36,38 @@ def literal(value, kind):
     raise ValueError(f"Unexpected value type or NUL in {kind} column")
 
 
-def sqlite_table(db, table):
+def selection(tables, flags):
+    selected = {}
+    for flag in flags:
+        table, _, names = flag.partition("=")
+        if table not in tables or table in selected:
+            raise ValueError("Specify --columns once per selected table")
+        columns = names.split(",")
+        if len(columns) != len(set(columns)):
+            raise ValueError("Duplicate column selection")
+        for column in columns:
+            identifier(column)
+        selected[table] = set(columns)
+    if selected and set(selected) != set(tables):
+        raise ValueError("With --columns, list columns for every selected table")
+    return selected
+
+
+def project(table, fields, selected):
+    if selected is None:
+        return fields
+    if not selected or selected - {col for col, *_ in fields}:
+        raise ValueError(f"Check selected column names for {table} (case sensitive)")
+    if any(key and col not in selected for col, _, _, key in fields):
+        raise ValueError(f"Include every primary key column for {table} or leave the table out")
+    return [field for field in fields if field[0] in selected]
+
+
+def projection(fields):
+    return ",".join(identifier(col) for col, *_ in fields)
+
+
+def sqlite_table(db, table, selected=None):
     name = identifier(table)
     if not db.execute(
         "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=? AND type='table'",
@@ -49,12 +80,17 @@ def sqlite_table(db, table):
         (col, None if hidden else types.get(declared.upper()), required, key)
         for _, col, declared, required, _, key, hidden in columns
     ]
-    return fields, db.execute(f"SELECT * FROM main.{name} LIMIT 1001")
+    fields = project(table, fields, selected)
+
+    def read():
+        yield from db.execute(f"SELECT {projection(fields)} FROM main.{name} LIMIT 1001")
+
+    return fields, read()
 
 
-def postgres_table(db, schema, table):
+def postgres_table(db, schema, table, selected=None):
     relation = identifier(schema) + "." + identifier(table)
-    db.execute(f"LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE")
+    db.execute(f"SELECT 1 FROM ONLY {relation} LIMIT 0")
     record = db.execute(
         """
         SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -81,6 +117,8 @@ def postgres_table(db, schema, table):
         (col, None if generated else types.get(oid), required, key) for col, oid, required, key, generated in columns
     ]
 
+    fields = project(table, fields, selected)
+
     def read():
         # Bound the response before materializing text on the client.
         lengths = [
@@ -97,16 +135,22 @@ def postgres_table(db, schema, table):
             raise ValueError("Text exceeds 1 MiB per row")
         if total and total > 4194304:
             raise ValueError("Selected SQL values exceed 4 MiB")
-        yield from db.execute(f"SELECT * FROM ONLY {relation} LIMIT 1001")
+        yield from db.execute(f"SELECT {projection(fields)} FROM ONLY {relation} LIMIT 1001")
 
     return fields, read()
 
 
-def snapshot(tables, read):
+def snapshot(tables, read, listing=False):
     remaining = 4 * 1024 * 1024
     for table in tables:
         name = identifier(table)
         columns, records = read(table)
+        if listing:
+            yield {
+                "table": table,
+                "columns": [{"name": col, "type": kind, "key": bool(key)} for col, kind, _, key in columns],
+            }
+            continue
         if not 1 <= len(columns) <= 32:
             raise ValueError("Expected 1–32 columns")
         definitions, keys, kinds, names = [], [], [], []
@@ -143,7 +187,7 @@ def snapshot(tables, read):
         yield name, names, rows, "".join(sql)
 
 
-def postgres(service, schema, tables):
+def postgres(service, schema, tables, selected=None, listing=False):
     import psycopg
 
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,63}", service):
@@ -158,7 +202,9 @@ def postgres(service, schema, tables):
             db.execute("SET LOCAL statement_timeout = '15s'")
             db.execute("SET LOCAL lock_timeout = '3s'")
             db.execute("SET LOCAL row_security = off")
-            return list(snapshot(tables, lambda table: postgres_table(db, schema, table)))
+            return list(
+                snapshot(tables, lambda table: postgres_table(db, schema, table, (selected or {}).get(table)), listing)
+            )
     except psycopg.Error:
         raise ValueError("PostgreSQL read failed. Check service, permissions, table names and timeouts") from None
 
@@ -176,19 +222,25 @@ def run(*args, sql=""):
     return result.stdout
 
 
-def copy(source, tables, output, schema=None):
+def copy(source, tables, output, schema=None, columns=(), listing=False):
     if not 1 <= len(tables) <= 8 or len(set(tables)) != len(tables):
         raise ValueError("Select 1–8 distinct tables")
     if output and (output.suffix != ".pga" or os.path.lexists(output)):
         raise ValueError("Choose a new .pga output path")
+    if listing and (columns or output):
+        raise ValueError("--list-columns cannot be combined with --columns or --output")
+    selected = selection(tables, columns)
     if schema is not None:
-        data = postgres(source, schema, tables)
+        data = postgres(source, schema, tables, selected, listing)
     else:
         with closing(sqlite3.connect(source.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("PRAGMA trusted_schema = OFF")
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
             db.execute("BEGIN")
-            data = list(snapshot(tables, lambda table: sqlite_table(db, table)))
+            data = list(snapshot(tables, lambda table: sqlite_table(db, table, selected.get(table)), listing))
+    if listing:
+        print(json.dumps(data, indent=2))
+        return
     for name, _, rows, sql in data:
         print(sql.split(";", 1)[0] + f";  -- {rows.total()} rows")
     if not output:
@@ -220,9 +272,20 @@ if __name__ == "__main__":
         parser.set_defaults(schema=None)
     parser.add_argument("tables", nargs="+")
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--columns",
+        action="append",
+        default=[],
+        metavar="TABLE=COL,COL",
+        help="Copy only these columns. Repeat for every table and include all primary keys.",
+    )
+    parser.add_argument(
+        "--list-columns", action="store_true", help="Print column metadata as JSON without reading table rows"
+    )
     args = parser.parse_args()
-    print("Data snapshot only. Defaults, auto-numbering, indexes, other constraints and triggers are omitted.")
+    if not args.list_columns:
+        print("Data snapshot only. Defaults, auto-numbering, indexes, other constraints and triggers are omitted.")
     try:
-        copy(args.source, args.tables, args.output, args.schema)
+        copy(args.source, args.tables, args.output, args.schema, args.columns, args.list_columns)
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError) as error:
         parser.exit(1, f"Import stopped: {error}\n")
