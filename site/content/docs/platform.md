@@ -721,12 +721,20 @@ Select a bar or choose **Inspect peak** to list the requests from that interval.
 
 The log keeps up to 240 events for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
+#### Find a GitHub Actions run
+
+In **Activity → Request ID or run URL**, paste the GitHub Actions run URL or type `run:123456789` with the full run ID. A run URL covers all attempts. Paste an attempt URL ending in `/attempts/2` to narrow the results to that attempt. Filtering happens in this tab.
+
+For new GitHub SQL requests, follow the run link to open the exact attempt in GitHub. The revision beside it identifies the database copy used at admission. For a PR check this is the preview’s revision. For a project check it is the project revision. Both execute on the database branch `main`. A later save can move the current revision.
+
+**Export JSON** retains the repository, run, attempt and revision. **Download report** omits those fields. Earlier activity has no run link. A job rejected before admission, including a stale revision, has no SQL event. Check the workflow log in GitHub.
+
 #### Investigate a slow or failed request
 
 For a query you just ran in the project’s Cloud SQL editor, choose **Activity → Find this tab’s last run**. The shortcut follows the last run in that tab, even if another app has queried the database since then.
 
 1. In your backend, capture the `X-PGArbor-Request-ID` response header alongside the HTTP status in your application logs. This opaque value also works as a Sentry event attribute. Keep tokens, parameters, SQL and result data out of logs. Avoid using a unique request ID as a metrics label.
-2. In **Activity**, paste the ID or its first few characters into **Request ID**. The search runs locally. Use the full ID if several requests match. An early rejection, proxy timeout or older request can lack an ID. A missing ID cannot tell you whether a save succeeded.
+2. In **Activity**, paste the ID or its first few characters into **Request ID or run URL**. The search runs locally. Use the full ID if several requests match. An early rejection, proxy timeout or older request can lack an ID. A missing ID cannot tell you whether a save succeeded.
 3. Clear the search to investigate related requests. Filter by **Source** and **Operation**, select a UTC interval and choose **Slowest first** or **Highest CPU**. The chart follows the ID, operation and source filters. The summary covers the matching list, including requests outside the chart when no interval is selected. **Reset filters** restores the full list.
 4. **Compute p95** uses the nearest rank among matching timed requests. **Total CPU** sums measured worker CPU milliseconds. Measurements arrive asynchronously. Choose **Refresh** to check again. Missing measurements stay unknown. Team editor and reviewer CPU belongs to the teammate and stays out of the project owner’s log.
 

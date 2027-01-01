@@ -98,13 +98,37 @@ const start = db.prepare(beginActivity);
 const finish = db.prepare(finishActivity);
 const activity = db.prepare(recentActivity);
 assert.equal(
-  start.get("save", 0, "console", null, "alice", 9, day, day),
+  start.get("save", 0, "console", null, null, null, null, "alice", 9, day, day),
   undefined,
 );
-const bob = start.get("save", 0, "console", null, "bob", 1, day, day);
+const bob = start.get(
+  "save",
+  0,
+  "console",
+  null,
+  null,
+  null,
+  null,
+  "bob",
+  1,
+  day,
+  day,
+);
 assert.equal(finish.run("ok", 10, 1, null, "alice", bob.id).changes, 0);
 for (let i = 0; i < 245; i++) {
-  const event = start.get("run", 0, "console", null, "alice", 1, day, day);
+  const event = start.get(
+    "run",
+    0,
+    "console",
+    null,
+    null,
+    null,
+    null,
+    "alice",
+    1,
+    day,
+    day,
+  );
   finish.run("ok", i, 2, null, "alice", event.id);
 }
 assert.equal(activity.all("alice").length, 240);
@@ -116,7 +140,7 @@ for (let i = 1; i <= 120; i++)
   assert.equal(reserve.get(day, "project", "alice", 1).used, i);
 assert.equal(reserve.get(day, "project", "alice", 1), undefined);
 assert.equal(
-  start.get("save", 0, "console", null, "alice", 1, day, day),
+  start.get("save", 0, "console", null, null, null, null, "alice", 1, day, day),
   undefined,
 );
 assert.equal(reserve.get(day, "project", "bob", 1).used, 1);

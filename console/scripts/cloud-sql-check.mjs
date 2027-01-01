@@ -485,7 +485,7 @@ try {
   );
   const lookup = discard.headers()["x-pgarbor-request-id"];
   expect(lookup).toMatch(/^[0-9a-f]{32}$/);
-  const input = dialog.getByLabel("Request ID", { exact: true });
+  const input = dialog.getByLabel("Request ID or run URL", { exact: true });
   await click("Find this tab’s last run");
   const lastId = await input.inputValue();
   expect(lastId).toMatch(/^[0-9a-f]{32}$/);

@@ -309,6 +309,8 @@ export async function job(request, env, query, attribute) {
     { sql: input.sql, branch: "main", save: false },
     {
       repository: rule.repository,
+      run: proof.run,
+      attempt: proof.attempt,
       connection: rule.id,
       check: check ? rule.id : undefined,
       approvedHead: check ? input.approvedHead : undefined,
