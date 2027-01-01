@@ -33,9 +33,9 @@ export default function Integrations() {
             [
               "Development",
               "Terminal",
-              "Codex & Claude Code",
-              "Install the local MCP plugin and skills for inspecting fixtures and comparing rows.",
-              "/docs/agents/",
+              "AI agents & MCP",
+              "Connect Codex, Claude Code, Cursor, VS Code or Windsurf to a local file and check a branch change.",
+              "/agents/",
             ],
             [
               "Development",

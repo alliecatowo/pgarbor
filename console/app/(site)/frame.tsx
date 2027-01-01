@@ -61,6 +61,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Developers</b>
           <Link href="/developers/">Developer hub</Link>
+          <Link href="/agents/">AI agents &amp; MCP</Link>
           <Link href="/benchmarks/">Benchmarks</Link>
           <Link href="/docs/">Documentation</Link>
           <Link href="/reference/">API reference</Link>
@@ -74,6 +75,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Resources</b>
           <Link href="/trust/">Trust center</Link>
+          <Link href="/security/">Security policy</Link>
           <Link href="/trust/data/">Data flow</Link>
           <Link href="/trust/deletion/">Export and deletion</Link>
           <Link href="/status/">Service status</Link>

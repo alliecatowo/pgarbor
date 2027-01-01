@@ -95,7 +95,7 @@ export default function Support() {
             <p>
               <a href={repo + "/security/advisories/new"}>Report privately ↗</a>
             </p>
-            <a href={repo + "/blob/main/SECURITY.md"}>Security policy ↗</a>
+            <Link href="/security/">Security policy →</Link>
           </div>
         </section>
         <section className="chapter-copy">
