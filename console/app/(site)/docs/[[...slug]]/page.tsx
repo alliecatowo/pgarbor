@@ -12,7 +12,7 @@ import { Snippet } from "../../interactions";
 
 const sections = [
   ["Get started", ["", "quickstart", "playground"]],
-  ["Development", ["dashboard", "branching", "agents"]],
+  ["Development", ["dashboard", "sqlite", "branching", "agents"]],
   ["Cloud & teams", ["platform", "cloud-sdks", "team-sql"]],
 ] as const;
 const groups = [

@@ -189,6 +189,13 @@ export default async function Developers(props: Props) {
             items={[
               [
                 "Local",
+                "Database",
+                "Import from SQLite",
+                "Copy selected tables into a new file and verify every row locally.",
+                "/docs/sqlite/",
+              ],
+              [
+                "Local",
                 "ChartLine",
                 "Browser benchmarks",
                 "Compare three queries across two table sizes and export the timings.",
