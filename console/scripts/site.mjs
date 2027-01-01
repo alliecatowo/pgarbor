@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkBlog } from "./blog-check.mjs";
 import { checkPicker } from "./column-picker-check.mjs";
 import { checkBenchmark } from "./benchmark-check.mjs";
 import { checkHub } from "./hub-check.mjs";
@@ -67,6 +68,7 @@ try {
       timeout: 15000,
     });
     await checkStarters(page);
+    await checkBlog(page, layout);
     await checkArchitecture(page);
     for (const path of [
       "cloud",

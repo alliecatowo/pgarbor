@@ -90,6 +90,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Project</b>
           <Link href="/about/">About PGArbor</Link>
+          <Link href="/blog/">Engineering blog</Link>
           <Link href="/brand/">Press kit</Link>
           <Link href="/roadmap/">Roadmap</Link>
           <a href={repo}>GitHub ↗</a>

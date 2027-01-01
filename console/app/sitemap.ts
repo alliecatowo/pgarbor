@@ -1,3 +1,4 @@
+import { posts } from "./(site)/blog/posts";
 import { comparisons } from "./(site)/compare/comparisons";
 import docs from "@/docs.json";
 export default function sitemap() {
@@ -24,6 +25,8 @@ export default function sitemap() {
     "/trust/",
     "/trust/data/",
     "/trust/deletion/",
+    "/blog/",
+    ...posts.map(({ slug }) => "/blog/" + slug + "/"),
     "/changelog/",
     "/roadmap/",
     "/developers/",
