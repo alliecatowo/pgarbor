@@ -24,6 +24,9 @@ export default function Enterprise() {
           revision to approve. Build a trial around your team’s requirements and
           see what would block a rollout.
         </p>
+        <div className="actions">
+          <Link href="/procurement/">Download security answers →</Link>
+        </div>
         <Planner />
         <section className="chapter-copy">
           <h2>Start with a small pilot.</h2>

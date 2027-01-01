@@ -16,6 +16,7 @@ export default function sitemap() {
     "/integrations/",
     "/agents/",
     "/limits/",
+    "/procurement/",
     "/privacy/",
     "/security/",
     "/trust/",

@@ -81,6 +81,7 @@ try {
       "integrations",
       "agents",
       "limits",
+      "procurement",
       "privacy",
       "security",
       "trust",
@@ -106,6 +107,35 @@ try {
         checkGuide(href);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
+      if (path === "procurement") {
+        const review = page.getByRole("region", {
+          name: "Security questionnaire",
+        });
+        const articles = review.getByRole("article");
+        await expect(articles).toHaveCount(14);
+        await review.getByRole("button", { name: "Unconfirmed" }).click();
+        await expect(articles).toHaveCount(3);
+        const search = review.getByRole("searchbox");
+        await search.fill("dpa");
+        await expect(articles).toHaveCount(1);
+        const download = review.getByRole("link", {
+          name: "Download visible answers",
+        });
+        const [file] = await Promise.all([
+          page.waitForEvent("download"),
+          download.click(),
+        ]);
+        expect(file.suggestedFilename()).toBe("pgarbor-vendor-review.csv");
+        const text = readFileSync(await file.path(), "utf8");
+        expect(text.trim().split("\r\n")).toHaveLength(2);
+        expect(text).toContain('"Contracts","Unconfirmed"');
+        expect(text).toContain("https://pgarbor.vercel.app/privacy/");
+        await search.fill("SSO");
+        await expect(download).toHaveCount(0);
+        await review.getByRole("button", { name: "Clear filters" }).click();
+        await expect(articles).toHaveCount(14);
+        await layout();
+      }
       if (path === "privacy") {
         const features = page.getByRole("group", { name: "Optional features" });
         const flows = page.getByRole("region", { name: "Selected data flows" });

@@ -75,6 +75,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Resources</b>
           <Link href="/trust/">Trust center</Link>
+          <Link href="/procurement/">Vendor review</Link>
           <Link href="/privacy/">Privacy &amp; providers</Link>
           <Link href="/security/">Security policy</Link>
           <Link href="/trust/data/">Data flow</Link>
