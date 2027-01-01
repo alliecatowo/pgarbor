@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
 import { manageTokens, appQuery, appConnection } from "../free/tokens.mjs";
 import { cloudQuery } from "../free/query.mjs";
+import { integrations, accessReview } from "../free/integrations.mjs";
 import { scrape } from "../free/metrics.mjs";
 db.exec(
   "INSERT INTO workspace(owner,name,revision,image) VALUES('eve','Private',1,x'01')",
@@ -264,6 +265,73 @@ assert.deepEqual(race.map((r) => r.status).sort(), [200, 429]);
 assert.equal(used(), original + 2);
 assert.equal(events(), 2);
 assert.equal((await counters()).used_today, 2);
+db.exec(
+  "INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES('cap-session',4102444800000,'cap-session',0,0,'eve')",
+);
+const limits = async (data, revision = 1, owner = "eve", id = "cap-session") =>
+  integrations(
+    new Request("https://example.invalid/api/free/integrations", {
+      method: data ? "POST" : "GET",
+      headers: {
+        "content-type": "application/json",
+        "x-revision": String(revision),
+      },
+      body: data
+        ? JSON.stringify({ password: "test", action: "limit", ...data })
+        : undefined,
+    }),
+    env,
+    auth,
+    { user: { id: owner }, session: { id } },
+  );
+const update = { id: cap.id, preview: null, previous: 2, limit: 3 };
+for (const limit of [undefined, 0, 121, "3", false, 1.5, 2]) {
+  assert.equal((await limits({ ...update, limit })).status, 400);
+}
+assert.equal((await limits({ ...update, password: "wrong" })).status, 403);
+db.exec(
+  "SAVEPOINT limit_owner;DELETE FROM workspace WHERE owner='bob';INSERT INTO workspace(owner,name,revision,image) VALUES('bob','Other',1,x'01');INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES('other',4102444800000,'other',0,0,'bob')",
+);
+assert.equal((await limits(update, 1, "bob", "other")).status, 409);
+db.exec("ROLLBACK TO limit_owner; RELEASE limit_owner");
+assert.equal((await limits(update, 2)).status, 409);
+assert.equal((await limits(update, 1, "eve", "revoked")).status, 409);
+assert.equal(
+  (await limits({ ...update, id: third.id, previous: null })).status,
+  409,
+);
+const inventory = async (id) =>
+  (await (await limits()).json()).apps.find((a) => a.id === id);
+assert.equal((await inventory(cap.id)).used_today, 2);
+assert.equal((await limits(update)).status, 204);
+assert.equal((await limits({ ...update, limit: 4 })).status, 409);
+assert.equal((await inventory(cap.id)).daily_limit, 3);
+assert.equal((await query(cap.token)).status, 200);
+assert.equal((await query(cap.token)).status, 429);
+assert.equal(
+  (await limits({ ...update, previous: 3, limit: null })).status,
+  204,
+);
+assert.equal((await query(cap.token)).status, 200);
+assert.equal(
+  (await limits({ ...update, previous: null, limit: 2 })).status,
+  204,
+);
+assert.equal((await query(cap.token)).status, 429);
+assert.equal((await inventory(cap.id)).used_today, 4);
+const report = await (await accessReview(env.DB, "eve")).json();
+assert(report.grants.some((g) => g.access === "Can save · Daily limit 2"));
+assert.equal(
+  db
+    .prepare(
+      "SELECT count(*) n FROM security_event WHERE owner='eve' AND action LIKE 'Project SQL daily limit changed%'",
+    )
+    .get().n,
+  3,
+);
+console.log(
+  "Live limit changes, stale edits, all-branch rejection, counters and history passed",
+);
 assert.equal((await query(third.token)).status, 200);
 db.prepare("UPDATE sql_key SET usage_day=date('now','-1 day') WHERE id=?").run(
   cap.id,
@@ -329,6 +397,25 @@ assert.equal((await query(trial.token)).status, 200);
 assert.equal((await query(trial.token)).status, 429);
 assert.equal(
   (await (await managePreview(p, "GET", null)).json()).keys[0].used_today,
+  1,
+);
+const trialChange = { id: trial.id, preview: p, previous: 1, limit: 5 };
+assert.equal((await limits({ ...trialChange, preview: sibling })).status, 409);
+assert.equal((await limits({ ...trialChange, preview: null })).status, 409);
+db.exec(
+  "INSERT INTO integration_pause(owner,id) VALUES('eve',lower(hex(randomblob(16))))",
+);
+assert.equal((await limits(trialChange)).status, 204);
+assert.equal((await query(trial.token)).status, 401);
+db.exec("DELETE FROM integration_pause WHERE owner='eve'");
+assert.equal((await inventory(trial.id)).used_today, 1);
+assert.equal((await query(trial.token)).status, 200);
+assert.equal(
+  db
+    .prepare(
+      "SELECT count(*) n FROM security_event WHERE owner='eve' AND action='Preview SQL daily limit changed from 1 to 5'",
+    )
+    .get().n,
   1,
 );
 assert.equal((await managePreview(p, "DELETE", { id: trial.id })).status, 204);

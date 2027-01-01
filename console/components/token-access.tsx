@@ -323,7 +323,7 @@ export default function TokenAccess({
                     <small>
                       {k.writable ? "Can save changes" : "Discard changes"}
                     </small>
-                    {k.daily_limit != null && (
+                    {k.daily_limit != null && k.used_today != null && (
                       <div className="grid gap-1 text-xs">
                         <strong>
                           {k.used_today} / {k.daily_limit} requests today
@@ -331,10 +331,10 @@ export default function TokenAccess({
                         <progress
                           aria-label="Connection requests today"
                           max={k.daily_limit}
-                          value={k.used_today}
+                          value={Math.min(k.used_today, k.daily_limit)}
                           className="h-1.5 w-full accent-emerald-700"
                         />
-                        {k.used_today === k.daily_limit && (
+                        {k.used_today >= k.daily_limit && (
                           <span>Limit reached · Resets at midnight UTC</span>
                         )}
                       </div>

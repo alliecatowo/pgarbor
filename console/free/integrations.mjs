@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { confirmPassword } from "./github.mjs";
+import { confirmPassword, uuid } from "./github.mjs";
 const empty = (status) => new Response(null, { status });
+
+const validLimit = (n) =>
+  n === null || (Number.isSafeInteger(n) && n >= 1 && n <= 120);
 
 export async function integrations(request, env, auth, session) {
   const owner = session.user.id;
@@ -14,6 +17,12 @@ export async function integrations(request, env, auth, session) {
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
       !(
+        (data?.action === "limit" &&
+          uuid(data.id) &&
+          (data.preview === null || uuid(data.preview)) &&
+          validLimit(data.previous) &&
+          validLimit(data.limit) &&
+          data.previous !== data.limit) ||
         data?.action === "pause" ||
         (data?.action === "resume" &&
           typeof data.id === "string" &&
@@ -27,6 +36,30 @@ export async function integrations(request, env, auth, session) {
     const guard =
       "EXISTS(SELECT 1 FROM workspace w JOIN session s ON s.userId=w.owner WHERE w.owner=? AND w.revision=? AND s.id=?)";
     const args = [owner, revision, session.session.id];
+    if (data.action === "limit") {
+      // Never reissue a credential or reset its UTC counter. Compare the limit
+      // displayed to the owner so another tab cannot overwrite a newer value.
+      const grant =
+        "id=? AND branch_name IS NOT NULL AND expires>unixepoch() AND daily_limit IS ?";
+      const values = [data.limit, data.id, data.previous, owner];
+      const updated = await (
+        data.preview
+          ? sql(
+              `UPDATE preview_sql_key SET daily_limit=? WHERE ${grant}
+           AND preview IN (SELECT id FROM live_preview WHERE owner=? AND id=?)
+           AND ${guard} RETURNING id`,
+              ...values,
+              data.preview,
+              ...args,
+            )
+          : sql(
+              `UPDATE sql_key SET daily_limit=? WHERE ${grant} AND owner=? AND ${guard} RETURNING id`,
+              ...values,
+              ...args,
+            )
+      ).first();
+      return empty(updated ? 204 : 409);
+    }
     const changed = await (
       data.action === "pause"
         ? sql(
@@ -63,8 +96,10 @@ function inventory(sql, owner) {
   return [
     sql("SELECT id,started FROM integration_pause WHERE owner=?", owner),
     sql(
-      `SELECT k.id,k.writable,k.branch_name,k.vercel,k.expires,k.last_read,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
-     UNION ALL SELECT k.id,k.writable,k.branch_name,k.vercel,min(k.expires,p.expires),k.last_read,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
+      `SELECT k.id,k.writable,k.branch_name,k.vercel,k.expires,k.last_read,
+      k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END AS used_today,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
+     UNION ALL SELECT k.id,k.writable,k.branch_name,k.vercel,min(k.expires,p.expires),k.last_read,
+      k.daily_limit,CASE WHEN k.usage_day=date('now') THEN k.daily_used ELSE 0 END,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
       owner,
       owner,
     ),
@@ -187,7 +222,8 @@ export async function accessReview(db, owner) {
     add(
       "Apps",
       name + " · " + k.id.slice(0, 8),
-      k.writable ? "Can save" : "Discard only",
+      (k.writable ? "Can save" : "Discard only") +
+        (k.daily_limit == null ? "" : " · Daily limit " + k.daily_limit),
       target + " · " + (k.branch_name || "All branches"),
       k.expires,
       !!k.writable,

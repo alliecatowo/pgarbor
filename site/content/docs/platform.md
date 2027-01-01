@@ -121,7 +121,7 @@ Work sessions last up to an hour. Sign out of your provider separately on shared
 In [Projects](/console), open **Access review** as the project owner. Check the project name, revision and capture time. The report covers your outgoing memberships and grants, including those on private previews. Access you received from another owner stays in **Organizations & teams → Join & review**.
 
 1. Select **People** to check pending invitations, memberships, shared downloads, editors and preview reviewers. A member with a separate preview review can appear twice. Search by username to check every team. [Remove a departing teammate](#remove-someone-from-an-organization) across all teams.
-2. Check **Apps** for branch scope and **Automation** for repository access, monitoring and encrypted backup exports. [Pausing integrations](#pause-integrations-during-an-incident) keeps these entries visible and marked paused. It leaves team access in place.
+2. Check **Apps** for branch scope and configured daily limits and **Automation** for repository access, monitoring and encrypted backup exports. [Pausing integrations](#pause-integrations-during-an-incident) keeps these entries visible and marked paused. It leaves team access in place.
 3. Select **Save grants** to see editors and apps with save permission. Check the protected project branches at the top. Project protections do not extend to preview copies. **Within 24h** lists entries set to expire within a day of the capture time. Access can end earlier through revocation, changed revisions or provider settings.
 4. **Refresh review** after changes. **Export full review** downloads the entire snapshot regardless of filters. It includes account, repository and branch names. Store it privately. Timestamps are Unix seconds.
 
@@ -429,7 +429,10 @@ Give a CI job 20 requests a day so a retry loop can spend at most 20 of your acc
 
 1. Open **Connect an app** or **Connect preview app**, select one branch and enter a whole number from 1 to 120 in **Daily SQL request limit**. Leave it empty to share the full allowance. All-branch connections require an empty field.
 2. Create the token or authorize Vercel. Every caller using that connection shares the counter, including Cloud MCP. Use separate connections for independent limits.
-3. Use **Refresh tokens** to check the count. To change a limit, replace the connection and revoke the old one.
+3. Go to **Projects → Integrations** to see today’s request count for every active project and preview connection, including connections without a cap. Choose **Refresh access** to update the counts.
+4. Expand **Change daily limit** on a single-branch grant. Enter the new limit or choose **Remove limit** to return to the shared allowance. Confirm your password and select **Save daily limit**. The token or Vercel identity, expiry and permissions stay the same.
+
+Changes apply to new requests. Lowering a limit below the current count stops further requests until midnight UTC or until you raise the limit. For example, after 12 requests, changing the limit to 15 leaves at most three more today. Changing a paused connection leaves integrations paused. Check [security history](#review-security-history) for the previous and new limits. The [access review](#review-project-access) includes configured caps and omits changing usage counts.
 
 Each batch admitted for execution counts once, even on SQL errors or discarded changes. Inspecting a connection and requests rejected before execution cost nothing. At the limit, SQL returns HTTP 429 until midnight UTC. The response’s `remaining` tracks the account, so a connection can run out while the account still has requests left.
 

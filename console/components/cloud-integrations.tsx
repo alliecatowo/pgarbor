@@ -16,6 +16,8 @@ import {
 type Token = { id: string; expires: number; last_read: number | null };
 type Grant = Token & {
   writable: number;
+  daily_limit: number | null;
+  used_today: number;
   branch_name: string | null;
   preview: string | null;
   name: string | null;
@@ -40,6 +42,111 @@ type Inventory = {
   } | null;
 };
 const date = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+
+function RequestLimit({
+  app,
+  disabled,
+  onSave,
+}: {
+  app: Grant;
+  disabled: boolean;
+  onSave: (password: string, limit: number | null) => void;
+}) {
+  const [value, edit] = useState(String(app.daily_limit ?? ""));
+  const [remove, clear] = useState(false);
+  const cap = app.daily_limit;
+  const reached = cap !== null && app.used_today >= cap;
+  return (
+    <div className="grid gap-2 rounded-md bg-muted/60 p-2 break-normal">
+      <div className="flex flex-wrap justify-between gap-1">
+        <strong>{app.used_today} requests today</strong>
+        <span>{cap === null ? "Shared allowance" : "Daily limit " + cap}</span>
+      </div>
+      {cap !== null && (
+        <progress
+          className="h-1.5 w-full accent-emerald-700"
+          aria-label="Daily requests used"
+          max={cap}
+          value={Math.min(cap, app.used_today)}
+        />
+      )}
+      {reached && <strong>Limit reached · Resets at midnight UTC</strong>}
+      {app.branch_name ? (
+        <details>
+          <summary className="cursor-pointer font-semibold">
+            Change daily limit
+          </summary>
+          <form
+            className="mt-2 grid gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const field = event.currentTarget.elements.namedItem("password");
+              if (!(field instanceof HTMLInputElement)) return;
+              const password = field.value;
+              field.value = "";
+              onSave(password, remove ? null : Number(value));
+            }}
+          >
+            <label>
+              Daily SQL requests
+              <Input
+                required
+                type="number"
+                min={1}
+                max={120}
+                step={1}
+                disabled={disabled || remove}
+                value={value}
+                onChange={(e) => edit(e.target.value)}
+                placeholder="1 to 120"
+              />
+            </label>
+            {cap !== null && (
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={remove}
+                  onChange={(e) => clear(e.target.checked)}
+                  disabled={disabled}
+                />
+                Remove limit and share the account allowance
+              </label>
+            )}
+            <p>
+              Changes apply to new requests. Today’s count stays the same. The
+              account limit still applies.
+            </p>
+            {!remove && value && Number(value) <= app.used_today && (
+              <p className="font-medium">
+                This limit will stop new requests until midnight UTC.
+              </p>
+            )}
+            <label>
+              Confirm limit password
+              <Input
+                type="password"
+                autoComplete="current-password"
+                required
+                name="password"
+                disabled={disabled}
+              />
+            </label>
+            <Button
+              type="submit"
+              disabled={
+                disabled || (!remove && (!value || Number(value) === cap))
+              }
+            >
+              Save daily limit
+            </Button>
+          </form>
+        </details>
+      ) : (
+        <p>Use a single-branch connection to set a limit.</p>
+      )}
+    </div>
+  );
+}
 
 export function CloudIntegrations({
   owner,
@@ -250,6 +357,13 @@ export function CloudIntegrations({
               </section>
               <section className="grid gap-2 text-sm">
                 <h3 className="font-semibold">Apps and monitoring</h3>
+                {info.apps.length > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    All apps draw from the same account allowance. Counts
+                    include failed SQL batches admitted today and reset at
+                    midnight UTC. Refresh access for new activity.
+                  </p>
+                )}
                 {!grants.length && (
                   <p className="text-muted-foreground">No unexpired grants.</p>
                 )}
@@ -312,6 +426,27 @@ export function CloudIntegrations({
                             : "All branches"}{" "}
                           · {app.writable ? "Read and save" : "Read only"}
                         </p>
+                      )}
+                      {app && app.used_today != null && (
+                        <RequestLimit
+                          key={String(app.daily_limit)}
+                          app={app}
+                          disabled={busy || action}
+                          onSave={(password, limit) =>
+                            void sync({
+                              path: "integrations",
+                              method: "POST",
+                              data: {
+                                action: "limit",
+                                password,
+                                limit,
+                                id: app.id,
+                                preview: app.preview,
+                                previous: app.daily_limit,
+                              },
+                            })
+                          }
+                        />
                       )}
                       {app?.vercel && (
                         <p>
