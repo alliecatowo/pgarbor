@@ -21,6 +21,11 @@ export default function MigrationCheck() {
           <code>main</code> and run the change on a new branch. Your SQL stays
           in this tab.
         </p>
+        <p className="lede">
+          <Link href="/docs/sqlite/">
+            Moving data from SQLite? Copy and verify a local snapshot →
+          </Link>
+        </p>
         <Lab />
         <section className="chapter-copy">
           <h2>What does this check prove?</h2>

@@ -715,6 +715,7 @@ jobs:
           set -euo pipefail
           chmod +x target/debug/pgarbor
           export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
+          python3 console/scripts/import_sqlite_test.py
           node plugins/pgarbor/test.mjs
           (cd bindings/go && go test ./...)
           mise run cloud-sdk
