@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { accountTag, changes, readBaseline } from "../lib/access-diff.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { db, env, browser } from "./email-login-fixture.mjs";
@@ -97,7 +98,57 @@ assert.equal(await change("resume", last), 429);
 env.LINKS = limit;
 assert.equal(await change("resume", last), 204);
 assert.equal(enabled(), 2);
-assert((await (await review()).json()).grants.every((g) => !g.paused));
+const currentReview = {
+  ...(await (await review()).json()),
+  accountTag: await accountTag(owner),
+};
+assert(currentReview.grants.every((g) => !g.paused));
+const before = readBaseline(
+  JSON.stringify({ ...report, accountTag: await accountTag(owner) }),
+  currentReview,
+);
+const diff = changes(before, currentReview);
+assert.deepEqual(diff.policies, ["Integrations resumed"]);
+assert.equal(diff.added.length, 5);
+assert.equal(diff.removed.length, 7);
+assert(diff.removed.some((g) => g.access === "Preview review"));
+const policy = changes(before, {
+  ...before,
+  requireTeamSso: true,
+  protectedBranches: ["review"],
+});
+assert.deepEqual(policy.policies, [
+  "Team SSO now required",
+  "Protection added · review",
+  "Protection removed · main",
+]);
+assert.deepEqual(
+  changes(before, { ...before, grants: before.grants.toReversed() }),
+  { added: [], removed: [], policies: [] },
+);
+const extra = before.grants[0];
+assert.deepEqual(
+  changes(before, { ...before, grants: [extra, ...before.grants] }).added,
+  [extra],
+);
+for (const bad of [
+  { project: "Other" },
+  { version: 2 },
+  { accountTag: await accountTag("other") },
+  { captured: currentReview.captured + 1 },
+  { revision: currentReview.revision + 1 },
+  { protectedBranches: [3] },
+  { grants: [null] },
+  { grants: [{ ...extra, expires: "soon" }] },
+  { grants: [{ ...extra, save: 1 }] },
+]) {
+  assert.throws(() =>
+    readBaseline(JSON.stringify({ ...report, ...bad }), currentReview),
+  );
+}
+console.log(
+  "Access scope and policy changes, duplicates, reorder and invalid files passed",
+);
 assert.equal(await change("pause"), 204);
 assert.equal(await change("resume", last), 409);
 run("DELETE FROM workspace WHERE owner=?");

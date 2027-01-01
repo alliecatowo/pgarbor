@@ -330,6 +330,15 @@ try {
     await expect(entries).toContainText(b.username);
     await expect(entries).toContainText("Preview review");
     await expect(entries).toContainText("Invitation");
+    const [file] = await Promise.all([
+      a.page.waitForEvent("download"),
+      a.click("Export full review"),
+    ]);
+    const baseline = JSON.parse(readFileSync(await file.path(), "utf8"));
+    expect(baseline.accountTag).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      JSON.stringify(baseline).includes(a.headers["x-workspace-owner"]),
+    ).toBe(false);
     await a.page.keyboard.press("Escape");
     await a.click("Organizations & teams");
     await a.page.getByText("People & access (1)", { exact: true }).click();
@@ -354,6 +363,45 @@ try {
     await expect(
       a.page.getByText("No team memberships or external grants."),
     ).toBeVisible();
+    await a.page.getByText("Compare with an earlier review").click();
+    const earlier = a.page.getByLabel("Earlier access review");
+    const load = (report) =>
+      earlier.setInputFiles({
+        name: "review.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(JSON.stringify(report)),
+      });
+    const missing = a.page.getByRole("list", { name: "No longer listed" });
+    const sent = [];
+    const watch = (req) => {
+      if (req.method() !== "GET") sent.push(req.method());
+    };
+    a.page.on("request", watch);
+    await earlier.setInputFiles(await file.path());
+    await expect(missing.locator("li")).toHaveCount(baseline.grants.length);
+    await expect(missing).toContainText("Invitation");
+    await expect(missing).toContainText("Preview review");
+    await expect(missing).toContainText(b.username);
+    expect(
+      await a.page
+        .getByRole("dialog")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    ).toBe(true);
+    await load({ ...baseline, accountTag: "0".repeat(64) });
+    await expect(a.page.getByRole("alert")).toContainText("valid review");
+    await expect(missing).toHaveCount(0);
+    await load({ ...baseline, accountTag: undefined });
+    await expect(missing).toHaveCount(0);
+    await a.page.getByLabel(/older file has no account fingerprint/).check();
+    await expect(missing).toContainText(b.username);
+    await a.click("Clear comparison");
+    await expect(missing).toHaveCount(0);
+    a.page.off("request", watch);
+    expect(sent).toEqual([]);
+    await file.delete();
+    console.log(
+      "Local offboarding comparison, account mismatch, legacy export and clearing passed",
+    );
     console.log(
       "Owner removed a reviewer and pending invitation across teams, and the old SQL grant stopped working",
     );
