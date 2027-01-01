@@ -75,6 +75,14 @@ function Report({ data }: { data: Usage }) {
           </p>
         </div>
       </div>
+      <a
+        className="text-sm underline underline-offset-4"
+        href="/limits/"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Cloud limits and retry guidance ↗
+      </a>
       {data.recorded_today !== used && (
         <p role="alert">
           Today’s recorded requests differ from the allowance counter. Refresh

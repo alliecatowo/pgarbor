@@ -80,6 +80,7 @@ try {
       "use-cases",
       "integrations",
       "agents",
+      "limits",
       "security",
       "trust",
       "trust/data",
@@ -104,6 +105,36 @@ try {
         checkGuide(href);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
+      if (path === "limits") {
+        const planner = page.getByRole("region", {
+          name: "Daily request planner",
+        });
+        await expect(planner).toContainText("52 requests left");
+        const app = planner.getByRole("slider", { name: /App and CI/ });
+        await app.press("End");
+        await expect(planner).toContainText("44 over the daily limit");
+        for (const slider of ["Cloud SQL opens", "Console batches"]) {
+          await planner
+            .getByRole("slider", { name: new RegExp(slider) })
+            .press("Home");
+        }
+        await expect(planner).toContainText("At the daily limit");
+        const file = page.getByLabel("Check a .pga file");
+        for (const [size, message] of [
+          [0, "Empty file"],
+          [1048575, "1 byte below"],
+          [1048576, "Exactly at the limit"],
+          [1048577, "1 byte over"],
+        ]) {
+          await file.setInputFiles({
+            name: "sample.pga",
+            mimeType: "application/octet-stream",
+            buffer: Buffer.alloc(size),
+          });
+          await expect(page.locator("#size")).toContainText(message);
+          await layout();
+        }
+      }
       if (path === "agents") {
         const clients = page.getByRole("group", { name: "MCP client" });
         for (const [name, key, config] of [

@@ -97,7 +97,8 @@ export default function Cloud() {
             <p>
               Use synthetic development data. The free pre-alpha includes one
               personal project up to 1 MiB, two previous saves and 120 Cloud SQL
-              requests per UTC day. Opening the editor uses a request.
+              requests per UTC day. Opening the editor uses a request.{" "}
+              <Link href="/limits/">Check your workload and file size →</Link>
             </p>
             <p>
               Cloud SQL runs short batches over HTTPS. Keep production workloads
