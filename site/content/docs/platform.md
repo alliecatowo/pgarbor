@@ -429,7 +429,7 @@ Give a CI job 20 requests a day so a retry loop can spend at most 20 of your acc
 2. Create the token or authorize Vercel. Every caller using that connection shares the counter, including Cloud MCP. Use separate connections for independent limits.
 3. Use **Refresh tokens** to check the count. To change a limit, replace the connection and revoke the old one.
 
-Each batch admitted for execution counts once, even on SQL errors or discarded changes. Inspecting a connection and requests rejected before execution cost nothing. At the limit, SQL returns HTTP 429 until midnight UTC. The response’s `usage.remaining` tracks the account, so a connection can run out while the account still has requests left.
+Each batch admitted for execution counts once, even on SQL errors or discarded changes. Inspecting a connection and requests rejected before execution cost nothing. At the limit, SQL returns HTTP 429 until midnight UTC. The response’s `remaining` tracks the account, so a connection can run out while the account still has requests left.
 
 ### Connect Vercel without a stored token
 
