@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Build matching editor and agent tools or a native companion CLI"
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export MISE_LOCKFILE=false
+revision=$(git rev-parse HEAD)
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Package from a clean revision." >&2
+  exit 1
+fi
+mkdir -p target
+stage=$(mktemp -d "$PWD/target/editor-stage-XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+out=$(mktemp -d "$PWD/target/editor-assets-XXXXXXXX")
+printf '%s\n' "$revision" >"$stage/REVISION"
+case "${1:-tools}" in
+  cli)
+    case "$(uname -s)-$(uname -m)" in
+      Darwin-arm64) arch=darwin-arm64 ;;
+      Linux-x86_64) arch=linux-x64 ;;
+      *) echo "Build the CLI from source on this platform." >&2; exit 1 ;;
+    esac
+    cargo build --locked --release -p pgarbor-cli --bin pgarbor >&2
+    mkdir "$stage/pgarbor"
+    cp "${CARGO_TARGET_DIR:-target}/release/pgarbor" LICENSE LICENSE-MIT LICENSE-APACHE LICENSING.md "$stage/REVISION" "$stage/pgarbor/"
+    export PGARBOR_BIN="$stage/pgarbor/pgarbor"
+    node --test editors/vscode/test/extension.test.mjs >&2
+    node plugins/pgarbor/test.mjs >&2
+    COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out/pgarbor-tools-$arch.tar.gz" pgarbor
+    ;;
+  tools)
+    mise run editor-check >&2
+    mise install npm:@vscode/vsce@4.1.1 >&2
+    mkdir "$stage/editor" "$stage/pgarbor-tools"
+    cp -R editors/vscode/{out,media,README.md,package.json} LICENSE LICENSE-APACHE LICENSE-MIT LICENSING.md "$stage/REVISION" "$stage/editor/"
+    (
+      cd "$stage/editor"
+      node - <<'JS'
+const pkg = require('./package.json');
+delete pkg.scripts;
+pkg.repository = {type:'git',url:'https://github.com/alliecatowo/pgarbor.git'};
+require('node:fs').writeFileSync('package.json', JSON.stringify(pkg,null,2)+'\n');
+JS
+      mise exec npm:@vscode/vsce@4.1.1 -- vsce package --no-dependencies --pre-release --out "$out/pgarbor.vsix" >&2
+    )
+    git archive HEAD -- .agents/plugins/marketplace.json .claude-plugin/marketplace.json \
+      plugins/pgarbor/{.claude-plugin,LICENSE,README.md,compare.mjs,mcp.json,plugin.json,server.mjs,skills} \
+      LICENSE LICENSE-APACHE LICENSE-MIT LICENSING.md | tar -x -C "$stage/pgarbor-tools"
+    cp "$stage/REVISION" "$stage/pgarbor-tools/"
+    cp packaging/editor-install.md "$stage/pgarbor-tools/README.md"
+    (cd "$stage" && python3 -m zipfile -c "$out/pgarbor-agents.zip" pgarbor-tools)
+    mkdir "$stage/check"
+    python3 -m zipfile -e "$out/pgarbor-agents.zip" "$stage/check"
+    python3 -m zipfile -e "$out/pgarbor.vsix" "$stage/check"
+    diff -ru editors/vscode/out "$stage/check/extension/out"
+    cmp "$stage/REVISION" "$stage/check/extension/REVISION"
+    diff -ru "$stage/pgarbor-tools" "$stage/check/pgarbor-tools"
+    check="$stage/check/pgarbor-tools/plugins/pgarbor"
+    cp plugins/pgarbor/{test,compare-test}.mjs "$check/"
+    node "$check/test.mjs" >&2
+    ;;
+  *) echo 'Usage: mise run editor-package [tools|cli]' >&2; exit 2 ;;
+esac
+echo "$out"
