@@ -28,7 +28,7 @@ codex plugin add pgarbor@pgarbor-tools
 For Claude Code, run these commands from the same directory.
 
 ```sh
-claude plugin marketplace add .
+claude plugin marketplace add "$PWD"
 claude plugin install pgarbor@pgarbor-tools
 ```
 

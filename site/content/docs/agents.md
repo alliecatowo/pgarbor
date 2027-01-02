@@ -36,6 +36,8 @@ Revoke the token in Projects when finished. Revocation blocks new queries. Resul
 
 ## Connect a file
 
+For an installable VS Code extension and local agent marketplace, follow the [editor and agent tools guide](https://github.com/alliecatowo/pgarbor/blob/main/packaging/editor-install.md). Use the matching CLI for migration checks and MCP setup. You can also build from a checkout with `mise run build`, then run `mise run editor-package tools` to generate the VSIX and ZIP.
+
 [Install the CLI](/docs/quickstart/) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and save its absolute path.
 
 ```sh
@@ -56,7 +58,7 @@ codex
 For Claude Code run
 
 ```sh
-claude plugin marketplace add .
+claude plugin marketplace add "$PWD"
 claude plugin install pgarbor@pgarbor-tools
 claude
 ```
