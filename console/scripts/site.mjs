@@ -95,6 +95,7 @@ try {
       "contribute",
       "brand",
       "faq",
+      "migrate",
       "migration-check",
       "why",
       "roadmap",
@@ -107,6 +108,63 @@ try {
         .locator('main a[href^="/docs/"]')
         .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
         checkGuide(href);
+      }
+      if (path === "migrate") {
+        const plan = page.getByRole("region", { name: "Snapshot planner" });
+        const commands = plan.locator("pre");
+        await expect(commands).toContainText(
+          "import-postgres -- shop_dev --schema public customers orders",
+        );
+        const tables = plan.getByLabel("Tables, separated by commas");
+        for (const value of [
+          "orders,orders",
+          "orders;echo",
+          "--output",
+          "a,b,c,d,e,f,g,h,i",
+        ]) {
+          await tables.fill(value);
+          await expect(commands).toHaveCount(0);
+        }
+        await tables.fill("orders");
+        const load = async (table) =>
+          plan.locator("input[type=file]").setInputFiles({
+            name: "columns.json",
+            mimeType: "application/json",
+            buffer: Buffer.from(
+              JSON.stringify([
+                {
+                  table,
+                  columns: [
+                    { name: "id", type: "integer", key: true },
+                    { name: "email", type: "text", key: false },
+                  ],
+                },
+              ]),
+            ),
+          });
+        await load("other");
+        await expect(plan.getByRole("alert")).toBeVisible();
+        await load("orders");
+        await expect(commands.last()).toHaveText(
+          "mise run import-postgres -- shop_dev --schema public orders --columns orders=id --output target/snapshot.pga",
+        );
+        await plan.getByLabel("orders.email").check();
+        await expect(commands.nth(1)).toContainText(
+          "--columns orders=id,email",
+        );
+        await layout();
+        await plan.getByRole("button", { name: "SQLite" }).click();
+        await expect(commands).toHaveCount(1);
+        await expect(commands).toContainText(
+          "import-sqlite -- target/shop.sqlite orders",
+        );
+        await load("orders");
+        await expect(commands.last()).toHaveText(
+          "mise run import-sqlite -- target/shop.sqlite orders --columns orders=id --output target/snapshot.pga",
+        );
+        await layout();
+        await plan.getByLabel("SQLite file path").fill("$(echo x)");
+        await expect(commands).toHaveCount(0);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
       if (path === "procurement") {

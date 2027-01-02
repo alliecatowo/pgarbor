@@ -42,6 +42,7 @@ export default function sitemap() {
     "/brand/",
     "/faq/",
     "/install/",
+    "/migrate/",
     "/migration-check/",
     "/compatibility",
     "/pricing/",

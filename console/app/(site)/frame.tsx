@@ -66,6 +66,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/docs/">Documentation</Link>
           <Link href="/reference/">API reference</Link>
           <Link href="/docs/cloud-sdks/">Cloud SDKs</Link>
+          <Link href="/migrate/">Migration planner</Link>
           <Link href="/migration-check/">Migration checker</Link>
           <Link href="/compatibility">Compatibility</Link>
           <Link href="/contribute/">Contribute</Link>
