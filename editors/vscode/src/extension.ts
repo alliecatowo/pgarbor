@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { createBranchTreeProvider, type BranchTreeNode } from "./branchTree";
@@ -7,6 +6,7 @@ import { createDiffContentProvider, PGARBOR_DIFF_SCHEME } from "./diffView";
 import { MCP_CLIENTS, PgarborCli, PgarborCliError, type McpClient } from "./pgarborCli";
 import {
   createSqlCodeLensProvider,
+  migrationInput,
   formatExecResultsAsHtml,
   formatExecResultsAsText,
   formatMigrateCheckAsHtml,
@@ -117,6 +117,24 @@ export function activate(context: vscode.ExtensionContext): void {
   const channel = vscode.window.createOutputChannel("PGArbor");
   outputChannel = channel;
   context.subscriptions.push(channel);
+
+  const panels = new Map<string, vscode.WebviewPanel>();
+  context.subscriptions.push({ dispose: () => {
+    for (const panel of panels.values()) panel.dispose();
+    panels.clear();
+  } });
+  function showReport(kind: string, title: string, html: string): void {
+    let panel = panels.get(kind);
+    if (!panel) {
+      panel = vscode.window.createWebviewPanel(kind, title, 2, { enableScripts: false });
+      panels.set(kind, panel);
+      panel.onDidDispose(() => panels.delete(kind));
+    } else {
+      panel.title = title;
+      panel.reveal(2);
+    }
+    panel.webview.html = html;
+  }
 
   const readBinaryPath = (): string => {
     const cfg = vscode.workspace.getConfiguration("pgarbor");
@@ -424,13 +442,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const report = await cli.execSql(dbPath, sql, { branch, format: "json" });
     channel.clear();
     channel.appendLine(formatExecResultsAsText(report));
-    const panel = vscode.window.createWebviewPanel(
-      "pgarbor.sqlResults",
-      `PGArbor SQL (${report.branch})`,
-      2 /* ViewColumn.Two */,
-      { enableScripts: false }
-    );
-    panel.webview.html = formatExecResultsAsHtml(report);
+    showReport("pgarbor.sqlResults", `PGArbor SQL (${report.branch})`, formatExecResultsAsHtml(report));
     if (!report.ok) {
       channel.show(true);
     }
@@ -441,45 +453,20 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!dbPath) {
       return;
     }
-    let sqlFile: string | null = null;
-    let tempDir: string | null = null;
-
-    if (arg && typeof arg === "object" && "fsPath" in arg && typeof (arg as vscode.Uri).fsPath === "string") {
-      sqlFile = (arg as vscode.Uri).fsPath;
+    const target = arg && typeof arg === "object" && "fsPath" in arg ? arg as vscode.Uri : undefined;
+    const source = migrationInput(target, vscode.window.activeTextEditor?.document, vscode.workspace.textDocuments);
+    if (!source) {
+      void vscode.window.showWarningMessage("Open a SQL migration file to check.", { modal: false });
+      return;
     }
-    const activeDoc = vscode.window.activeTextEditor?.document;
-    if (!sqlFile && activeDoc && !activeDoc.isUntitled && !activeDoc.isDirty) {
-      sqlFile = activeDoc.uri.fsPath;
-    }
-    try {
-      if (!sqlFile) {
-        if (!activeDoc) {
-          void vscode.window.showWarningMessage("Open a SQL migration file to check.", { modal: false });
-          return;
-        }
-        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgarbor-migrate-"));
-        sqlFile = path.join(tempDir, "migration.sql");
-        fs.writeFileSync(sqlFile, activeDoc.getText(), "utf8");
-      }
-      const report = await cli.migrateCheck(dbPath, sqlFile, {
-        branch: cachedActiveBranch ?? undefined
-      });
-      channel.clear();
-      channel.appendLine(formatMigrateCheckAsText(report));
-      const panel = vscode.window.createWebviewPanel(
-        "pgarbor.migrateCheck",
-        `PGArbor Migrate Check (${report.sourceBranch})`,
-        2 /* ViewColumn.Two */,
-        { enableScripts: false }
-      );
-      panel.webview.html = formatMigrateCheckAsHtml(report);
-      if (!report.ok) {
-        channel.show(true);
-      }
-    } finally {
-      if (tempDir) {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      }
+    const report = await cli.migrateCheck(dbPath, source.path, {
+      branch: cachedActiveBranch ?? undefined
+    }, source.buffer);
+    channel.clear();
+    channel.appendLine(formatMigrateCheckAsText(report));
+    showReport("pgarbor.migrateCheck", `PGArbor Migrate Check (${report.sourceBranch})`, formatMigrateCheckAsHtml(report));
+    if (!report.ok) {
+      channel.show(true);
     }
   });
 

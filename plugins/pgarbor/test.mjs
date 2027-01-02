@@ -12,6 +12,30 @@ const serverPath=fileURLToPath(new URL('server.mjs',import.meta.url));
 const cli=(...args)=>execFileSync(process.env.PGARBOR_BIN||'pgarbor',args);
 try {
   cli('init',db);
+  // Force both native pipe pressure and an early stdin close without touching the database.
+  const stub=join(dir,'fixture.cjs');
+  writeFileSync(stub,[
+    '#!/usr/bin/env node',
+    "if(process.argv.includes('--help'))process.exit(0);",
+    "if(process.env.EARLY_CLOSE){require('node:fs').closeSync(0);setTimeout(()=>process.exit(1),500);}",
+    "else require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
+    " process.stderr.write('diagnostic'.repeat(200000),()=>console.log(JSON.stringify({id:JSON.parse(line).id,result:{ready:true}})));",
+    "});"
+  ].join('\n'),{mode:0o755});
+  for(const early of ['', '1']){
+    const requests=[
+      {jsonrpc:'2.0',method:'initialize',id:1,params:{padding:'a'.repeat(1500000)}},
+      {jsonrpc:'2.0',method:'ping',id:2}
+    ];
+    const lines=execFileSync(process.execPath,[serverPath],{
+      input:requests.map(r=>JSON.stringify(r)).join('\n')+'\n',encoding:'utf8',timeout:8000,
+      env:{...process.env,PGARBOR_BIN:stub,PGARBOR_AGENT_DB:db,EARLY_CLOSE:early}
+    }).trim().split('\n').map(s=>JSON.parse(s));
+    if(early)assert.equal(lines[0].error.code,-32603);
+    else assert.equal(lines[0].result.ready,true);
+    assert.deepEqual(lines[1],{jsonrpc:'2.0',id:2,result:{}});
+  }
+  console.log('MCP diagnostic pressure and early pipe closure passed');
   cli('exec',db,'-c','CREATE TABLE trees(id int); INSERT INTO trees VALUES(42)');
   cli('branch','create','preview','--db',db);
   const call=(name,args={})=>['tools/call',{name,arguments:args}];

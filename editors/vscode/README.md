@@ -11,7 +11,9 @@ Zero-runtime-dependency editor extension for [PGArbor](../../README.md) — a si
 - **Migration safety check**: runs `pgarbor migrate check` on an ephemeral branch and displays hazards, schema changes, and row deltas.
 - **MCP config setup**: generates or writes client MCP config for VS Code, Cursor, Windsurf, Claude, Codex, or all clients via `pgarbor mcp --setup`.
 
-All CLI calls use `execFile` with `shell: false` (no shell interpolation).
+All CLI calls use `execFile` with `shell: false`. Run SQL sends the selection or editor contents over standard input, keeping queries out of process arguments. Migration checks read unsaved edits directly from the targeted open document, including CodeLens actions in another tab. Saved files still use their paths. SQL results and migration reports each reuse a panel. Output and errors may include data from your statements.
+
+The extension requires a trusted workspace. Set `pgarbor.binaryPath` in machine settings if the CLI is outside PATH.
 
 ## Requirements
 
@@ -19,6 +21,8 @@ All CLI calls use `execFile` with `shell: false` (no shell interpolation).
 - The `pgarbor` CLI binary on `PATH` (or set `pgarbor.binaryPath`).
 
 ## Installation
+
+From a repository checkout with the CLI built, run `mise run editor-check` to compare a fresh TypeScript build with the shipped JavaScript and run the live extension tests.
 
 This extension has zero runtime npm dependencies and ships pre-compiled CommonJS output in `out/` (rebuilt with `tsc -p ./tsconfig.json`).
 

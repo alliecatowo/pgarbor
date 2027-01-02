@@ -769,6 +769,7 @@ jobs:
           mise run cloud-databricks check
           cd console
           env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+          (cd .. && mise run editor-check)
           env -u PGARBOR_TENANTS node scripts/runtime.mjs
           pnpm lint
           node scripts/runtime-check.mjs

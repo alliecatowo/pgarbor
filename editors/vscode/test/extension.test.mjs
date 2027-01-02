@@ -34,6 +34,7 @@ import {
 } from "../out/statusBar.js";
 import {
   detectSqlCodeLenses,
+  migrationInput,
   escapeHtml,
   formatExecResultsAsHtml,
   formatExecResultsAsText,
@@ -69,6 +70,8 @@ test("package.json manifest is valid with zero runtime dependencies", () => {
   assert.equal(pkg.name, "pgarbor");
   assert.equal(pkg.displayName, "PGArbor");
   assert.equal(pkg.engines?.vscode, ">=1.85.0");
+  assert.equal(pkg.capabilities.untrustedWorkspaces.supported, false);
+  assert.equal(pkg.contributes.configuration.properties["pgarbor.binaryPath"].scope, "machine");
   assert.ok(Array.isArray(pkg.activationEvents));
   assert.ok(pkg.activationEvents.includes("onView:pgarbor.branches"));
   assert.ok(pkg.activationEvents.includes("onLanguage:sql"));
@@ -207,7 +210,7 @@ test("CLI arg builders produce safe argv arrays without shell interpolation", ()
     "--format=json",
     "--branch=main",
     "--read-only",
-    "--command=-- comment\nSELECT 1;"
+    "--command-stdin"
   ]);
   assert.deepEqual(buildMigrateCheckArgs("app.pga", "mig.sql", { branch: "main", strict: true }), [
     "--json",
@@ -232,6 +235,44 @@ test("CLI arg builders produce safe argv arrays without shell interpolation", ()
   assert.throws(() => buildBranchCreateArgs("app.pga", "bad\0name"), PgarborCliError);
   assert.throws(() => buildBranchListArgs(""), PgarborCliError);
   assert.throws(() => buildMcpSetupArgs("app.pga", "invalid-client"), PgarborCliError);
+});
+
+test("migration selection respects the targeted dirty document and unsaved editors", () => {
+  const doc = (name, dirty, scheme = "file") => ({
+    uri: { scheme, fsPath: name, toString: () => scheme + ":" + name },
+    isDirty: dirty, isUntitled: scheme === "untitled", getText: () => "buffer:" + name
+  });
+  const active = doc("active.sql", true);
+  const dirty = doc("migration.sql", true);
+  const clean = doc("disk.sql", false);
+  const docs = [active, dirty, clean];
+  assert.deepEqual(migrationInput(dirty.uri, active, docs), { path: "-", buffer: "buffer:migration.sql" });
+  assert.deepEqual(migrationInput(clean.uri, active, docs), { path: "disk.sql" });
+  assert.deepEqual(migrationInput(undefined, doc("new", false, "untitled"), []), { path: "-", buffer: "buffer:new" });
+  assert.equal(migrationInput(doc("closed", true, "untitled").uri, active, docs), undefined);
+});
+
+test("SQL travels intact over stdin and stays out of executable arguments", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pgarbor-vscode-input-"));
+  try {
+    const stub = path.join(dir, "fake-pgarbor.cjs");
+    fs.writeFileSync(stub, [
+      "#!/usr/bin/env node",
+      "const input = require('node:fs').readFileSync(0, 'utf8');",
+      "console.log(JSON.stringify({branch:'main',ok:true,statements:[{sql:input,rows:[process.argv.slice(2)]}]}));"
+    ].join("\n"), { mode: 0o755 });
+    const cli = new PgarborCli({ binaryPath: stub });
+    const sql = "-- " + "a".repeat(300000) + "\nSELECT 'café';";
+    const result = await cli.execSql("app.pga", sql);
+    assert.equal(result.statements[0].sql, sql);
+    assert.deepEqual(result.statements[0].rows[0], ["--json", "exec", "--db=app.pga", "--format=json", "--command-stdin"]);
+    const script = await cli.execSql("app.pga", sql, { scriptPath: "script.sql" });
+    assert.equal(script.statements[0].sql, "");
+    assert.equal(script.statements[0].rows[0].at(-1), "--script=script.sql");
+    await assert.rejects(cli.execSql("app.pga", "a\0b"), /NUL/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("PgarborCli runs via execFile without invoking a shell", async () => {
@@ -688,6 +729,10 @@ test(
         "ALTER TABLE users ADD COLUMN age int NOT NULL;\nDROP TABLE IF EXISTS old_tmp;\n",
         "utf8"
       );
+      const draft = await cli.migrateCheck(dbPath, migFailPath, { branch: "main" }, "CREATE TABLE unsaved_note (id int);");
+      assert.equal(draft.ok, true);
+      assert.equal(draft.scratchDeleted, true);
+      assert.ok(draft.schema.some((s) => s.name === "public.unsaved_note"));
       const migFail = await cli.migrateCheck(dbPath, migFailPath, { branch: "main" });
       assert.equal(migFail.ok, false);
       assert.equal(migFail.scratchDeleted, true);
