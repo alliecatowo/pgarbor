@@ -6,6 +6,10 @@ on:
     - cron: '43 6 * * *'
   workflow_dispatch:
     inputs:
+      browser:
+        description: Run the full public site browser suite on production
+        type: boolean
+        default: false
       recovery:
         description: Also test encrypted restore on a disposable account
         type: boolean
@@ -54,3 +58,24 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
         working-directory: console
       - run: mise run public-health recovery
+  browser:
+    if: github.event_name == 'workflow_dispatch' && inputs.browser && github.repository == 'alliecatowo/pgarbor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: rust node pnpm github:wasm-bindgen/wasm-bindgen
+          cache: false
+      - name: Prepare local engine and reference fixtures
+        run: |
+          mise run wasm
+          cd console
+          pnpm install --frozen-lockfile
+          node scripts/runtime.mjs
+      - name: Check public pages, SQL playground and offline recovery
+        run: mise run site-smoke https://pgarbor.vercel.app

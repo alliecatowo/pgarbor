@@ -259,6 +259,36 @@ try {
         }
       }
       if (path === "agents") {
+        const downloads = page.locator("#downloads");
+        for (const [label, asset] of [
+          ["VS Code", "pgarbor.vsix"],
+          ["Agent plugin", "pgarbor-agents.zip"],
+          ["Linux x64", "pgarbor-tools-linux-x64.tar.gz"],
+          ["Apple Silicon", "pgarbor-tools-darwin-arm64.tar.gz"],
+        ]) {
+          await downloads
+            .getByRole("button", { name: label, exact: true })
+            .click();
+          await expect(
+            downloads.getByRole("link", { name: "Download " + asset }),
+          ).toHaveAttribute(
+            "href",
+            "https://github.com/alliecatowo/pgarbor/releases/download/tools-v0.1.0-pre-alpha.5.1/" +
+              asset,
+          );
+          await expect(downloads.getByRole("status")).toBeEmpty();
+          await downloads
+            .getByLabel("Verify your download")
+            .setInputFiles({
+              name: asset,
+              mimeType: "application/octet-stream",
+              buffer: Buffer.from("wrong"),
+            });
+          await expect(downloads.getByRole("status")).toContainText(
+            "File mismatch",
+          );
+          await layout();
+        }
         const clients = page.getByRole("group", { name: "MCP client" });
         for (const [name, key, config] of [
           ["Claude Code", "claude", ".mcp.json"],
@@ -274,7 +304,7 @@ try {
           await expect(page.locator("#connect")).toContainText(config);
           await layout();
         }
-        await page.locator("main summary").click();
+        await page.getByText("Check your agent’s answer").click();
         await expect(page.getByText(/Tree 1 went/)).toBeVisible();
       }
       if (path === "security") {

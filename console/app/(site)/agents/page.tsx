@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { Frame } from "../frame";
 import { Snippet } from "../interactions";
+import { Downloads } from "./downloads";
 import { Setup } from "./setup";
 
 export const metadata = {
@@ -26,8 +27,8 @@ export default function Agents() {
               against the answer below.
             </p>
             <div className="actions">
-              <Link className="cta" href="/install/">
-                Get the CLI
+              <Link className="cta" href="#downloads">
+                Get the tools
               </Link>
               <Link href="#connect">Choose your editor ↓</Link>
             </div>
@@ -45,6 +46,7 @@ trial          ╰───────●`}</pre>
             </p>
           </aside>
         </section>
+        <Downloads />
         <section className="chapter-copy">
           <h2>01 / Plant the test data</h2>
           <div className="min-w-0">

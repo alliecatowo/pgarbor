@@ -95,7 +95,11 @@ export default async function Install({
           <a href={repo + "/blob/" + tag + "/LICENSING.md"}>
             Small Business license
           </a>{" "}
-          before installing.
+          before installing. For VS Code, Codex or Claude Code,{" "}
+          <Link href="/agents/#downloads">
+            download the editor tools and matching CLI
+          </Link>
+          .
         </p>
         <nav aria-label="Choose a package">
           {options.map(([id, name, Icon]) => (

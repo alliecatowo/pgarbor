@@ -91,6 +91,7 @@ The playground runs in your browser. Free accounts include 120 Cloud SQL request
 | I want to… | Start here |
 |---|---|
 | Install a CLI, Python wheel, Node tarball or Docker image | [GitHub package guide](packaging/) |
+| Install VS Code, Codex or Claude Code tools | [Downloads and checksums](https://pgarbor.vercel.app/agents/#downloads) · [Setup](packaging/editor-install.md) |
 | Give my agent a disposable database | [Codex and Claude Code](plugins/pgarbor/) · [MCP walkthrough](https://pgarbor.vercel.app/docs/agents/) |
 | Share a database with a reviewer | [Cloud plans · coming soon](https://pgarbor.vercel.app/pricing/) · [Launch roadmap](docs/COMMERCIAL.md) |
 | Use PGArbor from Go | [Go adapter](bindings/go/) |
