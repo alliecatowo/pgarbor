@@ -39,7 +39,11 @@ function parse(text: string): Table[] {
   }
   return data;
 }
-export default function ColumnPicker() {
+export default function ColumnPicker({
+  plan,
+}: {
+  plan?: { command: string; tables: string[] };
+}) {
   const [data, set] = useState<Table[]>([]);
   const [chosen, select] = useState<Set<string>>(new Set());
   const [error, fail] = useState(false);
@@ -53,6 +57,12 @@ export default function ColumnPicker() {
     try {
       if (file.size > 131072) throw Error();
       const tables = parse(await file.text());
+      if (
+        plan &&
+        (tables.length !== plan.tables.length ||
+          tables.some((t) => !plan.tables.includes(t.table)))
+      )
+        throw Error();
       if (id === request.current) set(tables);
     } catch {
       if (id === request.current) fail(true);
@@ -91,7 +101,8 @@ export default function ColumnPicker() {
       </span>
       {error && (
         <span role="alert">
-          Choose a valid column list up to 128 KiB with simple SQL names.
+          Choose a valid column list up to 128 KiB with simple SQL names
+          {plan ? " matching the selected tables" : ""}.
         </span>
       )}
       {data.length > 0 && (
@@ -130,7 +141,26 @@ export default function ColumnPicker() {
               </div>
             </fieldset>
           ))}
-          {ready ? (
+          {ready && plan ? (
+            <div className="min-w-0">
+              <strong>3. Verify the selection</strong>
+              <p>
+                Inspect the proposed schema and row counts. Check that every
+                selected column, including keys, is safe to copy.
+              </p>
+              <Snippet language="sh" text={plan.command + " " + flags} />
+              <p>
+                When ready, create a verified snapshot. Choose a new filename if
+                target/snapshot.pga already exists.
+              </p>
+              <Snippet
+                language="sh"
+                text={
+                  plan.command + " " + flags + " --output target/snapshot.pga"
+                }
+              />
+            </div>
+          ) : ready ? (
             <div>
               Append these options to the import command for the same tables.
               Review the printed schema before adding an output path.

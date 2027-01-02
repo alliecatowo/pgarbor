@@ -22,7 +22,8 @@ export default function MigrationCheck() {
           in this tab.
         </p>
         <p className="lede">
-          Copy and verify local data from{" "}
+          <Link href="/migrate/">Build import commands</Link> for a local
+          snapshot. Copy and verify local data from{" "}
           <Link href="/docs/postgres/">PostgreSQL</Link> or{" "}
           <Link href="/docs/sqlite/">SQLite</Link>.
         </p>
