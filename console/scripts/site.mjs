@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkMonitors } from "./monitor-check.mjs";
 import { checkAcademy } from "./academy-check.mjs";
 import { checkBlog } from "./blog-check.mjs";
 import { checkPicker } from "./column-picker-check.mjs";
@@ -373,6 +374,7 @@ try {
           .click();
         await expect(page.locator(".directory>a")).toHaveCount(5);
         await expect(page.locator(".directory")).toContainText("Sentry");
+        await checkMonitors(page, layout, checkGuide);
       }
     }
     await page.goto("/");

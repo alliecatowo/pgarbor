@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { Frame } from "../frame";
+import { monitors } from "./monitors";
 import Directory from "../directory";
 export const metadata = {
   title: "Integrations",
@@ -72,41 +73,16 @@ export default function Integrations() {
               "Ask the operator to register your organization’s provider, then sign in with a separate work profile.",
               "/docs/platform/#organization-sign-in",
             ],
-            [
-              "Monitoring",
-              "Activity",
-              "Prometheus & Grafana",
-              "Scrape project gauges and launch a local dashboard with alert rules using Docker Compose.",
-              "/docs/platform/#connect-monitoring",
-            ],
-            [
-              "Monitoring",
-              "ChartLine",
-              "OpenTelemetry",
-              "Forward metrics through a collector you run to your own OTLP destination.",
-              "/docs/platform/#connect-monitoring",
-            ],
-            [
-              "Monitoring",
-              "Webhook",
-              "Sentry",
-              "Route project health alerts from Alertmanager through a self-hosted relay.",
-              "/docs/platform/#send-alerts-to-sentry",
-            ],
-            [
-              "Monitoring",
-              "Activity",
-              "Datadog",
-              "Run the collector configuration for the US1 OTLP endpoint with an anonymous project alias.",
-              "/docs/platform/#send-metrics-to-datadog",
-            ],
-            [
-              "Monitoring",
-              "Webhook",
-              "Slack & webhooks",
-              "Route firing and resolved alerts from your local monitoring stack.",
-              "/docs/platform/#send-alerts-to-slack-or-a-webhook",
-            ],
+            ...monitors.map(
+              (m) =>
+                [
+                  "Monitoring",
+                  m.icon,
+                  m.name,
+                  m.summary,
+                  "/integrations/" + m.slug + "/",
+                ] as const,
+            ),
             [
               "Analytics",
               "Database",

@@ -31,7 +31,7 @@ const symbols = {
   Webhook,
   ChartLine,
 };
-type Item = [string, keyof typeof symbols, string, string, string];
+type Item = readonly [string, keyof typeof symbols, string, string, string];
 export default function Directory({
   items,
   label,
