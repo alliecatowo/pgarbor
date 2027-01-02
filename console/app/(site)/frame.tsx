@@ -60,6 +60,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         </div>
         <div>
           <b>Developers</b>
+          <Link href="/learn/">SQL academy</Link>
           <Link href="/developers/">Developer hub</Link>
           <Link href="/agents/">AI agents &amp; MCP</Link>
           <Link href="/benchmarks/">Benchmarks</Link>

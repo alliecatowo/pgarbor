@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkAcademy } from "./academy-check.mjs";
 import { checkBlog } from "./blog-check.mjs";
 import { checkPicker } from "./column-picker-check.mjs";
 import { checkBenchmark } from "./benchmark-check.mjs";
@@ -95,6 +96,7 @@ try {
       "contribute",
       "brand",
       "faq",
+      "learn",
       "migrate",
       "migration-check",
       "why",
@@ -109,6 +111,7 @@ try {
         .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
         checkGuide(href);
       }
+      if (path === "learn") await checkAcademy(page, layout);
       if (path === "migrate") {
         const plan = page.getByRole("region", { name: "Snapshot planner" });
         const commands = plan.locator("pre");
