@@ -1,4 +1,4 @@
-# PGArbor MCP & Agent Plugin (v0.3.0)
+# PGArbor MCP & Agent Plugin
 
 Install Node 22.12+ and a current PGArbor CLI on `PATH`. The plugin server (`server.mjs`) implements **MCP 2025-11-25** (negotiating across `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`) and bridges cleanly to native `pgarbor mcp <db>` whenever the `pgarbor` binary is available, while preserving `compare_rows` and legacy tool aliases (`branches`, `tables`, `schema_diff`, `query`).
 
