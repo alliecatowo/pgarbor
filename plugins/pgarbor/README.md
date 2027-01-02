@@ -102,6 +102,10 @@ pgarbor branch for-git --create --from main
 pgarbor branch for-git --git-branch feat/login --prefix work/ --json
 ```
 
+## If the native server disconnects
+
+The bridge uses standard output for protocol replies and discards the native child’s diagnostic stream. A broken input pipe fails the outstanding call. Check the branch state before repeating a write, since the command may already have committed. For diagnostics, run the native CLI directly against a disposable database.
+
 ## Testing
 
 Run `node plugins/pgarbor/test.mjs` to exercise MCP 2025-11-25 negotiation, annotations, resources, prompts, protected-branch safety, read-only enforcement, and `compare_rows`. See [license terms](LICENSE).

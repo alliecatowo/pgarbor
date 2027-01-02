@@ -186,7 +186,8 @@ function buildExecArgs(dbPath, sql, options = {}) {
         args.push(`--script=${assertNonEmptySafe(options.scriptPath, "scriptPath")}`);
     }
     else {
-        args.push(`--command=${assertSafeString(sql, "sql")}`);
+        assertSafeString(sql, "sql");
+        args.push("--command-stdin");
     }
     return args;
 }
@@ -624,12 +625,12 @@ class PgarborCli {
     getBinaryPath() {
         return this.binaryPath;
     }
-    runRaw(args, allowNonZero = false) {
+    runRaw(args, allowNonZero = false, input) {
         for (const arg of args) {
             assertSafeString(arg, "cli arg");
         }
         return new Promise((resolve, reject) => {
-            (0, node_child_process_1.execFile)(this.binaryPath, args, {
+            const child = (0, node_child_process_1.execFile)(this.binaryPath, args, {
                 cwd: this.cwd,
                 env: this.env,
                 encoding: "utf8",
@@ -645,6 +646,15 @@ class PgarborCli {
                 }
                 resolve({ stdout, stderr, exitCode });
             });
+            // Always finish stdin, even for an empty editor buffer. A failed write
+            // must not be reported as a successful execution of a shorter query.
+            if (child.stdin) {
+                child.stdin.on("error", reject);
+                child.stdin.end(input);
+            }
+            else if (input !== undefined) {
+                reject(new Error("Cannot send SQL to PGArbor."));
+            }
         });
     }
     async status(dbPath) {
@@ -681,7 +691,7 @@ class PgarborCli {
     }
     async execSql(dbPath, sql, options = {}) {
         // `pgarbor exec --json` still prints a structured JSON report when a statement fails.
-        const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true);
+        const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true, options.scriptPath ? undefined : sql);
         const trimmed = res.stdout.trim();
         if (trimmed.startsWith("{")) {
             const parsed = asJsonObject(trimmed, "exec");
@@ -694,9 +704,13 @@ class PgarborCli {
         }
         return parseExecResult(res.stdout);
     }
-    async migrateCheck(dbPath, sqlFile, options = {}) {
+    async migrateCheck(dbPath, sqlFile, options = {}, buffer) {
+        if (buffer !== undefined) {
+            assertSafeString(buffer, "migration");
+            sqlFile = "-";
+        }
         // `pgarbor migrate check --json` prints its full JSON report even when hazards/SQL fail.
-        const res = await this.runRaw(buildMigrateCheckArgs(dbPath, sqlFile, options), true);
+        const res = await this.runRaw(buildMigrateCheckArgs(dbPath, sqlFile, options), true, buffer);
         const trimmed = res.stdout.trim();
         if (trimmed.startsWith("{")) {
             const parsed = asJsonObject(trimmed, "migrate check");

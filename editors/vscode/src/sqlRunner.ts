@@ -1,6 +1,23 @@
 import type * as vscodeType from "vscode";
 import type { ExecReport, MigrateCheckReport } from "./pgarborCli";
 
+// A CodeLens can target a different document from the active editor.
+export function migrationInput(
+  target: vscodeType.Uri | undefined,
+  active: vscodeType.TextDocument | undefined,
+  documents: readonly vscodeType.TextDocument[]
+): { path: string; buffer?: string } | undefined {
+  const uri = target ?? active?.uri;
+  if (!uri) return undefined;
+  const doc = target
+    ? documents.find(candidate => candidate.uri.toString() === uri.toString())
+    : active;
+  if (doc && (doc.isDirty || doc.isUntitled || uri.scheme !== "file")) {
+    return { path: "-", buffer: doc.getText() };
+  }
+  return uri.scheme === "file" ? { path: uri.fsPath } : undefined;
+}
+
 export interface SqlStatementSpan {
   readonly sql: string;
   readonly startLine: number;

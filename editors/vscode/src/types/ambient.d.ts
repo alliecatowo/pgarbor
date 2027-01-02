@@ -30,7 +30,12 @@ declare module "node:child_process" {
     args: readonly string[],
     options: ExecFileOptions,
     callback: (error: ExecFileError | null, stdout: string, stderr: string) => void
-  ): unknown;
+  ): {
+    stdin: {
+      on(event: "error", handler: (error: Error) => void): void;
+      end(input?: string): void;
+    } | null;
+  };
 }
 
 declare module "node:fs" {
@@ -257,6 +262,7 @@ declare module "vscode" {
   }
 
   export interface WebviewPanel extends Disposable {
+    onDidDispose(listener: () => void): Disposable;
     readonly webview: Webview;
     title: string;
     reveal(viewColumn?: ViewColumn): void;
@@ -314,6 +320,7 @@ declare module "vscode" {
   }
 
   export namespace workspace {
+    export const textDocuments: readonly TextDocument[];
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
     export function getConfiguration(section?: string): WorkspaceConfiguration;
     export function onDidChangeConfiguration(listener: (e: ConfigurationChangeEvent) => unknown): Disposable;

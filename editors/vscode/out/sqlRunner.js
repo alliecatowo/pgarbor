@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.migrationInput = migrationInput;
 exports.escapeHtml = escapeHtml;
 exports.splitSqlStatements = splitSqlStatements;
 exports.detectStatementHazards = detectStatementHazards;
@@ -9,6 +10,19 @@ exports.formatExecResultsAsHtml = formatExecResultsAsHtml;
 exports.formatMigrateCheckAsText = formatMigrateCheckAsText;
 exports.formatMigrateCheckAsHtml = formatMigrateCheckAsHtml;
 exports.createSqlCodeLensProvider = createSqlCodeLensProvider;
+// A CodeLens can target a different document from the active editor.
+function migrationInput(target, active, documents) {
+    const uri = target ?? active?.uri;
+    if (!uri)
+        return undefined;
+    const doc = target
+        ? documents.find(candidate => candidate.uri.toString() === uri.toString())
+        : active;
+    if (doc && (doc.isDirty || doc.isUntitled || uri.scheme !== "file")) {
+        return { path: "-", buffer: doc.getText() };
+    }
+    return uri.scheme === "file" ? { path: uri.fsPath } : undefined;
+}
 function escapeHtml(value) {
     return value
         .replaceAll("&", "&amp;")

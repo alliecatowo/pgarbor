@@ -111,12 +111,13 @@ class NativeBridge {
   ensureStarted() {
     if (this.child && !this.closed) return;
     if (!isValidDbPath(db)) throw new Error(dbMissingMessage());
-    const child = spawn(bin, buildNativeArgs(), {stdio:['pipe','pipe','pipe']});
+    // Only stdout carries JSON-RPC. Never buffer or relay native diagnostics.
+    const child = spawn(bin, buildNativeArgs(), {stdio:['pipe','pipe','ignore']});
     this.child = child;
     this.closed = false;
     const rl = createInterface({input:child.stdout});
     rl.on('line', line => {
-      if (!line.trim()) return;
+      if (this.child !== child || this.closed || !line.trim()) return;
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       const entry = this.pending.get(msg.id);
@@ -126,6 +127,8 @@ class NativeBridge {
       entry.resolve(msg);
     });
     const failAll = err => {
+      // Late close events must not reject a replacement process's requests.
+      if (this.child !== child || this.closed) return;
       this.closed = true;
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
@@ -133,8 +136,14 @@ class NativeBridge {
       }
       this.pending.clear();
     };
+    const broken = () => {
+      failAll(new Error('Native MCP transport closed. Check the database state before retrying.'));
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    };
+    child.stdin.on('error', broken);
+    rl.on('error', broken);
     child.on('error', err => failAll(err));
-    child.on('exit', code => failAll(new Error(`pgarbor mcp exited (${code ?? 'signal'})`)));
+    child.on('close', code => failAll(new Error(`pgarbor mcp exited (${code ?? 'signal'})`)));
   }
 
   request(method, params, timeoutMs = 15000) {

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Verify the shipped VS Code extension and exercise it against the local CLI"
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+export PGARBOR_BIN="${PGARBOR_BIN:-$root/target/debug/pgarbor}"
+if [[ ! -x "$PGARBOR_BIN" ]]; then
+  echo "Run mise run build or set PGARBOR_BIN to the CLI executable." >&2
+  exit 1
+fi
+mkdir -p target
+out="$(mktemp -d "$root/target/editor-check-XXXXXXXX")"
+trap 'rm -rf "$out"' EXIT
+# Share the console's locked compiler without adding extension dependencies.
+(
+  cd console
+  if [[ ! -x node_modules/.bin/tsc ]]; then
+    env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+  fi
+  pnpm exec tsc -p ../editors/vscode --outDir "$out"
+)
+diff -ru editors/vscode/out "$out"
+node --test editors/vscode/test/extension.test.mjs
