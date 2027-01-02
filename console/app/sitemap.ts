@@ -1,3 +1,4 @@
+import { monitors } from "./(site)/integrations/monitors";
 import { posts } from "./(site)/blog/posts";
 import { comparisons } from "./(site)/compare/comparisons";
 import docs from "@/docs.json";
@@ -17,6 +18,7 @@ export default function sitemap() {
     "/templates/",
     "/use-cases/",
     "/integrations/",
+    ...monitors.map((m) => "/integrations/" + m.slug + "/"),
     "/agents/",
     "/limits/",
     "/procurement/",

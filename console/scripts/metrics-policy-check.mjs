@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { inspectSample } from "../app/(site)/integrations/sample.ts";
 import { checkHealth } from "./health-workflow-check.mjs";
 import { db, env } from "./cloud-test-db.mjs";
 import assert from "node:assert/strict";
@@ -71,11 +72,37 @@ for (const [key, value] of Object.entries({
   window_full: 0,
 }))
   assert.ok(body.includes("pgarbor_cloud_" + key + " " + value + "\n"), key);
+const sample = inspectSample(body);
+assert.equal(sample.requests, 42);
+assert.equal(sample.p95, 1.9);
+for (const [timed, p95, slow] of [
+  [4, 2.1, false],
+  [5, 2, false],
+  [5, 2.1, true],
+]) {
+  const varied = body
+    .replace("timed_15m 20", "timed_15m " + timed)
+    .replace("compute_p95_seconds 1.9", "compute_p95_seconds " + p95);
+  assert.equal(
+    inspectSample(varied).alerts.some((a) => a.startsWith("Slow compute")),
+    slow,
+  );
+}
+assert.match(sample.alerts.join(" "), /Interrupted SQL/);
+for (const invalid of [
+  body + body,
+  body.replace("daily_limit 120", "daily_limit 0"),
+  body.replace("timed_15m 20", "timed_15m 0"),
+  body.replace("exhausted_apps 0", "exhausted_apps 1"),
+])
+  assert.throws(() => inspectSample(invalid));
 assert.equal((await read()).status, 429);
 db.exec(`UPDATE metrics_key SET last_read=unixepoch()-16;
 WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<241)
 INSERT INTO cloud_activity(owner,operation,outcome) SELECT 'alice','run','failed' FROM seq`);
 const full = await (await read()).text();
+assert.equal(inspectSample(full).p95, undefined);
+assert.match(inspectSample(full).alerts.join(" "), /Repeated failures/);
 assert.match(full, /pgarbor_cloud_window_full 1\n/);
 assert.match(full, /pgarbor_cloud_failed_15m 240\n/);
 assert.doesNotMatch(full, /compute_p95/);
@@ -97,6 +124,7 @@ db.exec(`
  ('test-preview','hidden-preview',0,'f','Private',1,1,date('now'),unixepoch()+600);
 `);
 const apps = await (await read()).text();
+assert.match(inspectSample(apps).alerts.join(" "), /App limit reached/);
 assert.match(apps, /pgarbor_cloud_capped_apps 3\n/);
 assert.match(apps, /pgarbor_cloud_exhausted_apps 2\n/);
 assert.doesNotMatch(apps, /Private|hidden-|test-preview|alice|bob/);
@@ -127,6 +155,10 @@ db.exec(
 await checkBackup(0, 0);
 db.exec("UPDATE github_backup SET expires=expires-130000");
 const overdue = await checkBackup(1, 0);
+assert.match(
+  inspectSample(overdue).alerts.join(" "),
+  /Backup upload unconfirmed/,
+);
 assert.match(
   checkHealth(overdue, { alarm: true }),
   /Backup upload unconfirmed/,
